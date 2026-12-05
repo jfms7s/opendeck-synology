@@ -193,6 +193,46 @@ and `SHA256SUMS`. The draft's notes hold the smoke-test checklist below, unticke
 (`scripts/release-body.mjs` copies it from this README); publish the draft only after
 running it.
 
+## Mutation testing
+
+[cargo-mutants](https://mutants.rs/) 27.1.0 checks that the tests fail when the code
+changes. The settings are in `.cargo/mutants.toml`.
+
+```bash
+cargo install --locked cargo-mutants@27.1.0
+mkdir -p ~/.cache/mutation-tmp
+TMPDIR=~/.cache/mutation-tmp CARGO_BUILD_JOBS=2 cargo mutants -j 2
+```
+
+- **Scope:** the core modules: `src/dsm/`, `services.rs`, `secrets.rs`, `poller.rs`,
+  `settings.rs`, `status.rs`, `logging.rs`, `inspector.rs` and `main.rs`. A run over all
+  of `src/` took more than 45 minutes, so the presentation and key glue (`metrics.rs`,
+  `metric.rs`, `format.rs`, `render/`, `actions.rs`, `instances.rs`) are left out; their
+  unit tests still run. Also left out: the plugin wiring in `main.rs` that no test can
+  reach without a running OpenDeck (`main`, `OpenDeckSettings::save`,
+  `GlobalEvents::plugin_ready`), and `KeyringStore`'s `get`/`set`, which talk to the real
+  keyring and are tested only by `keyring_round_trip` (ignored; CI runs it on macOS).
+  Like `cargo test`, every mutant runs against the fake NAS and the in-memory keyring;
+  none reaches the system keyring or a NAS.
+- **Baseline:** 89.8% on 2026-12-05 (554 mutants: 317 caught, 70 timed out, 44 missed,
+  123 unviable and left out; about 38 minutes locally with `-j 2`). Score = (caught +
+  timeout) / (caught + timeout + missed).
+- **Threshold:** 84 (baseline floor minus 5), the `threshold` input in
+  `.github/workflows/mutation.yml`: the full run fails below it. Raise it as the score
+  improves; don't lower it to get a red run through.
+- **Report:** `mutants.out/` (`missed.txt` lists the survivors, `outcomes.json` the counts,
+  `log/` one log per mutant).
+- **CI:** `.github/workflows/mutation.yml` calls `opendeck-plugin-ci`'s reusable
+  `mutation.yml`. Every Monday at 05:37 UTC (and on demand with
+  `gh workflow run mutation.yml`) it runs every mutant and checks the threshold. On pull
+  requests touching `src/`, `Cargo.toml`, `Cargo.lock` or `.cargo/mutants.toml` it
+  mutates only the changed lines and only reports; it never blocks a merge and is not a
+  required check. Both upload `mutants.out/` as the `mutation-report` artifact (14 days).
+- **Equivalent mutants:** when a surviving mutant can't change behaviour, add an
+  `exclude_re` entry matching its name (as `cargo mutants --list` prints it) to
+  `.cargo/mutants.toml`, with a comment giving the reason. Don't skip a mutant just
+  because no test catches it; add the test.
+
 ## Manual smoke-test checklist
 
 Run this against a live OpenDeck + Stream Deck (with dials) and a DSM 7 NAS with 2FA,
