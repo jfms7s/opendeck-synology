@@ -23,3 +23,5 @@ jobs:
     with:
       # max(0, floor(baseline score) - 5): baseline 89.8 on 2026-12-05 (README "Mutation testing").
       threshold: 84
+      # Local full run ~38 min, CI ~2.5x slower: the default 120 would be too tight.
+      timeout-minutes: 180

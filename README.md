@@ -224,8 +224,9 @@ TMPDIR=~/.cache/mutation-tmp CARGO_BUILD_JOBS=2 cargo mutants -j 2
   `log/` one log per mutant).
 - **CI:** `.github/workflows/mutation.yml` calls `opendeck-plugin-ci`'s reusable
   `mutation.yml`. Every Monday at 05:37 UTC (and on demand with
-  `gh workflow run mutation.yml`) it runs every mutant and checks the threshold. On pull
-  requests touching `src/`, `Cargo.toml`, `Cargo.lock` or `.cargo/mutants.toml` it
+  `gh workflow run mutation.yml`) it runs every mutant and checks the threshold. That
+  job may take 180 minutes (`timeout-minutes`): the full run takes about 38 minutes
+  locally and roughly 2.5 times that on GitHub. On pull requests touching `src/`, `Cargo.toml`, `Cargo.lock` or `.cargo/mutants.toml` it
   mutates only the changed lines and only reports; it never blocks a merge and is not a
   required check. Both upload `mutants.out/` as the `mutation-report` artifact (14 days).
 - **Equivalent mutants:** when a surviving mutant can't change behaviour, add an
