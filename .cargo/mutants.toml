@@ -1,0 +1,30 @@
+# cargo-mutants settings (CI: opendeck-plugin-ci's reusable mutation.yml; README "Mutation testing").
+# A mutant gets 3x the unmutated test time before it counts as timed out.
+timeout_multiplier = 3.0
+# Scope: the core modules (dsm/, services, secrets, poller, settings, status, logging,
+# inspector). A run over all of src/ took more than 45 minutes locally (907 mutants;
+# broken discovery or connect mutants each wait out the 20 s test timeout), so the
+# presentation and key glue below are left out (their unit tests still run in CI).
+exclude_globs = [
+  "src/metrics.rs",   # poll state -> Reading (pure display mapping)
+  "src/metric.rs",    # the action catalogue
+  "src/format.rs",    # number and unit formatting
+  "src/render/**",    # SVG keys and dial layouts
+  "src/actions.rs",   # OpenDeck action handlers
+  "src/instances.rs", # per-key render tasks
+]
+# main.rs stays in scope: GlobalEvents::did_receive_global_settings has a test
+# (a_keyring_prompt_does_not_hold_up_other_events). Only its plugin wiring, which
+# no test can reach without a running OpenDeck, is left out:
+# - main: builds the real keyring store and HTTP transport, then openaction::run;
+# - OpenDeckSettings::save and GlobalEvents::plugin_ready: one openaction call each.
+exclude_re = [
+  "replace main -> ",
+  " in main$",
+  "OpenDeckSettings>::save ",
+  "GlobalEvents>::plugin_ready ",
+  # KeyringStore's get/set talk to the real system keyring. Only the #[ignore]d
+  # keyring_round_trip tests them (CI runs it on macOS); tests never use the real
+  # keyring, so no mutation run can catch these 4 mutants.
+  "KeyringStore>::(get|set) ",
+]
