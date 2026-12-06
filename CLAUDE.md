@@ -16,6 +16,7 @@ cargo build --release --locked && node build.mjs --zip  # ./opendeck-synology.st
 node build.mjs --check-only                         # Cargo.toml and manifest.json versions agree
 cargo +1.88.0 check --all-targets --locked          # MSRV (CI: msrv, msrv-macos); needs the 1.88.0 toolchain
 REQUIRE_REAL_FIXTURES=1 cargo test recorded         # parsers vs. local real NAS captures
+TMPDIR=~/.cache/mutation-tmp CARGO_BUILD_JOBS=2 cargo mutants -j 2  # mutation testing (README "Mutation testing")
 ```
 
 CI also cross-builds aarch64 and starts it under qemu (`aarch64`), runs the macOS job with the real Keychain round trip (`macos`) and `cargo-deny` (`advisories`); none of these run locally.
