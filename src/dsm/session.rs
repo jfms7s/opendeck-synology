@@ -745,6 +745,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_denied_api_still_relogs_in_when_the_session_is_lost() {
+        for lost in SESSION_LOST {
+            // s1 and s2 deny the API; once `expired`, s2 is gone and s3 works.
+            let expired = Arc::new(AtomicBool::new(false));
+            let e = expired.clone();
+            let fake = numbered_sids_by_sid(move |sid| match sid {
+                "s3" => Ok(json!({ "ok": true })),
+                "s2" if e.load(SeqCst) => Err(lost),
+                _ => Err(105),
+            });
+            let (on_did, _) = did_log();
+            let s = Session::new(fake.clone(), creds(None), on_did);
+            let storage = crate::dsm::api::STORAGE;
+            assert_eq!(s.call(storage, "load_info", &[]).await, denied(storage));
+            expired.store(true, SeqCst);
+            assert_eq!(
+                s.call(storage, "load_info", &[]).await,
+                Ok(json!({ "ok": true })),
+                "{lost} after a denial"
+            );
+            assert_eq!(fake.count("login"), 3, "{lost} still gets its re-login");
+        }
+    }
+
+    /// `numbered_sids`, answering every other request by its sid.
+    fn numbered_sids_by_sid(
+        answer: impl Fn(&str) -> Result<Value, i64> + Send + Sync + 'static,
+    ) -> Arc<FakeDsm> {
+        let logins = AtomicU32::new(0);
+        FakeDsm::new(move |r| match get(r, "method").as_deref() {
+            Some("login") => Ok(json!({ "sid": format!("s{}", logins.fetch_add(1, SeqCst) + 1) })),
+            Some("logout") => Ok(json!({})),
+            _ => answer(get(r, "_sid").as_deref().unwrap_or_default()),
+        })
+    }
+
+    #[tokio::test]
     async fn a_relogin_after_a_lost_session_sends_no_logout() {
         let logins = Arc::new(AtomicU32::new(0));
         let l = logins.clone();
