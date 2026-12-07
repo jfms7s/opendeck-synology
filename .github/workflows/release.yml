@@ -14,11 +14,19 @@ jobs:
       contents: write
       id-token: write
       attestations: write
-    uses: jfms7s/opendeck-plugin-ci/.github/workflows/release.yml@23bbcf8f5867f8c5e104d4444dc5c04a287a9704 # main after v0.1.1 (mutation.yml, SHA-pinned eng-metrics-lab)
+    uses: jfms7s/opendeck-plugin-ci/.github/workflows/release.yml@63750bba562e6e2f817dbe9652ed4272dcfff562 # main after v0.1.1 (release runs CI's checks)
     with:
+      # The same values as ci.yml (scripts/check-drift.sh compares them); CI's macos-check,
+      # aarch64 and aarch64-check are check-macos, aarch64-linux and check-aarch64 here.
       audit: "cargo-deny"
       check-macos: "scripts/check-binary.sh aarch64-apple-darwin {bin}"
       aarch64-linux: true
       check-x86_64: "scripts/check-binary.sh x86_64-unknown-linux-gnu {bin}"
       check-aarch64: "scripts/check-binary.sh aarch64-unknown-linux-gnu {bin}"
       release-notes: true
+      test-extra: |
+        # keyring silently falls back to an in-memory mock store when the OS
+        # backend is missing; fail if the Secret Service backend leaves the graph.
+        cargo tree --locked -e normal --target x86_64-unknown-linux-gnu -i secret-service --depth 0 | grep -q '^secret-service '
+        shellcheck scripts/check-binary.sh
+      macos-extra: "cargo test --locked keyring_round_trip -- --ignored"
