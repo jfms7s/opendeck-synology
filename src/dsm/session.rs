@@ -8,16 +8,22 @@
 //!   retrying a wrong password is what trips DSM's auto-block.
 //! - `logout` closes a session for good: a request still on its way when the
 //!   connection was replaced can't sign it in again and leak a DSM session.
+//! - An API that still says 105 after a fresh login is denied to this
+//!   account: that is believed for `DENIAL_MEMORY`, so a poll of it doesn't
+//!   sign in and out again each time.
 
 use crate::dsm::api::{AUTH, ApiInfo, ApiMap, discover};
 use crate::dsm::error::{AuthError, DsmError};
 use crate::dsm::transport::Transport;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::Duration;
 use tokio::sync::Mutex;
+use tokio::time::Instant;
 
 /// DSM lists sessions by this name (Control Panel › Security › Account activity).
 pub const SESSION_NAME: &str = "OpenDeck";
@@ -29,6 +35,9 @@ const SESSION_LOST: [i64; 3] = [106, 107, 119];
 const NO_PERMISSION: i64 = 105;
 /// DSM's "API does not exist".
 const NO_SUCH_API: i64 = 102;
+/// How long a denial confirmed on a fresh login is believed without another
+/// re-login; afterwards one more round picks up a permission granted in DSM.
+const DENIAL_MEMORY: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Clone)]
 pub struct Credentials {
@@ -69,6 +78,10 @@ pub struct Session {
     /// Set by `logout`: a replaced session must never sign in again, or a
     /// request still on its way would leave a session behind in DSM.
     closed: AtomicBool,
+    /// APIs that answered 105 again on a fresh login, and when. Outside
+    /// `state`, whose lock is held across logins: a successful call clears
+    /// its entry without waiting for one. Never held across an await.
+    denied: StdMutex<HashMap<String, Instant>>,
 }
 
 impl Session {
@@ -84,6 +97,7 @@ impl Session {
             }),
             on_did,
             closed: AtomicBool::new(false),
+            denied: StdMutex::new(HashMap::new()),
         }
     }
 
@@ -101,7 +115,15 @@ impl Session {
             code: NO_SUCH_API,
         })?;
         let code = match self.request(info, api, method, &sid, params).await? {
-            Ok(data) => return Ok(data),
+            Ok(data) => {
+                self.forget_denial(api);
+                return Ok(data);
+            }
+            // Denied on a fresh login not long ago: believe it this time,
+            // rather than sign in and out again on every poll.
+            Err(NO_PERMISSION) if self.recently_denied(api) => {
+                return Err(DsmError::Permission { api: api.into() });
+            }
             Err(code) if SESSION_LOST.contains(&code) || code == NO_PERMISSION => code,
             Err(code) => {
                 return Err(DsmError::Api {
@@ -121,13 +143,36 @@ impl Session {
             self.send_logout(auth, &old).await;
         }
         match self.request(info, api, method, &sid, params).await? {
-            Ok(data) => Ok(data),
-            Err(NO_PERMISSION) => Err(DsmError::Permission { api: api.into() }),
+            Ok(data) => {
+                self.forget_denial(api);
+                Ok(data)
+            }
+            Err(NO_PERMISSION) => {
+                self.remember_denial(api);
+                Err(DsmError::Permission { api: api.into() })
+            }
             Err(code) => Err(DsmError::Api {
                 api: api.into(),
                 code,
             }),
         }
+    }
+
+    /// Whether `api` answered 105 on a fresh login within `DENIAL_MEMORY`.
+    fn recently_denied(&self, api: &str) -> bool {
+        let denied = self.denied.lock().unwrap();
+        denied
+            .get(api)
+            .is_some_and(|at| at.elapsed() < DENIAL_MEMORY)
+    }
+
+    fn remember_denial(&self, api: &str) {
+        let now = Instant::now();
+        self.denied.lock().unwrap().insert(api.to_string(), now);
+    }
+
+    fn forget_denial(&self, api: &str) {
+        self.denied.lock().unwrap().remove(api);
     }
 
     /// Logs in with a 2FA code, asking DSM to remember this device; the new
@@ -598,6 +643,105 @@ mod tests {
             .map(|r| get(&r, "_sid"))
             .collect();
         assert_eq!(logouts, [Some("s1".to_string())], "the replaced sid, only");
+    }
+
+    /// A NAS that numbers its sids (`s1`, `s2`, ...), answers logout, and
+    /// answers every other request with `answer(api)`.
+    fn numbered_sids(
+        answer: impl Fn(&str) -> Result<Value, i64> + Send + Sync + 'static,
+    ) -> Arc<FakeDsm> {
+        let logins = AtomicU32::new(0);
+        FakeDsm::new(move |r| match get(r, "method").as_deref() {
+            Some("login") => Ok(json!({ "sid": format!("s{}", logins.fetch_add(1, SeqCst) + 1) })),
+            Some("logout") => Ok(json!({})),
+            _ => answer(get(r, "api").as_deref().unwrap_or_default()),
+        })
+    }
+
+    fn denied(api: &str) -> Result<Value, DsmError> {
+        Err(DsmError::Permission { api: api.into() })
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_denial_skips_the_relogin_on_the_next_poll() {
+        let fake = numbered_sids(|_| Err(105));
+        let (on_did, _) = did_log();
+        let s = Session::new(fake.clone(), creds(None), on_did);
+        let storage = crate::dsm::api::STORAGE;
+        assert_eq!(s.call(storage, "load_info", &[]).await, denied(storage));
+        assert_eq!(s.call(storage, "load_info", &[]).await, denied(storage));
+        assert_eq!(
+            fake.count("login"),
+            2,
+            "the second poll believes the denial"
+        );
+        assert_eq!(fake.count("logout"), 1, "and replaces no session");
+    }
+
+    #[tokio::test]
+    async fn a_denied_api_leaves_other_apis_alone() {
+        use crate::dsm::api::{STORAGE, UPGRADE};
+        let fake = numbered_sids(|api| match api {
+            UTILIZATION => Ok(json!({ "ok": true })),
+            _ => Err(105),
+        });
+        let (on_did, _) = did_log();
+        let s = Session::new(fake.clone(), creds(None), on_did);
+        assert_eq!(s.call(STORAGE, "load_info", &[]).await, denied(STORAGE));
+        assert_eq!(
+            s.call(UTILIZATION, "get", &[]).await,
+            Ok(json!({ "ok": true }))
+        );
+        assert_eq!(fake.count("login"), 2, "no login for a working API");
+        assert_eq!(s.call(UPGRADE, "check", &[]).await, denied(UPGRADE));
+        assert_eq!(
+            fake.count("login"),
+            3,
+            "a first 105 on another API still gets its re-login"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_denial_is_confirmed_again_after_an_hour() {
+        let fake = numbered_sids(|_| Err(105));
+        let (on_did, _) = did_log();
+        let s = Session::new(fake.clone(), creds(None), on_did);
+        let storage = crate::dsm::api::STORAGE;
+        assert_eq!(s.call(storage, "load_info", &[]).await, denied(storage));
+        tokio::time::advance(Duration::from_secs(59 * 60)).await;
+        assert_eq!(s.call(storage, "load_info", &[]).await, denied(storage));
+        assert_eq!(fake.count("login"), 2, "still within the hour");
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert_eq!(s.call(storage, "load_info", &[]).await, denied(storage));
+        assert_eq!(fake.count("login"), 3, "one more confirmation round");
+        assert_eq!(s.call(storage, "load_info", &[]).await, denied(storage));
+        assert_eq!(fake.count("login"), 3, "remembered again");
+    }
+
+    #[tokio::test]
+    async fn a_success_forgets_the_denial() {
+        let granted = Arc::new(AtomicBool::new(false));
+        let g = granted.clone();
+        let fake = numbered_sids(move |_| {
+            if g.load(SeqCst) {
+                Ok(json!({ "ok": true }))
+            } else {
+                Err(105)
+            }
+        });
+        let (on_did, _) = did_log();
+        let s = Session::new(fake.clone(), creds(None), on_did);
+        let storage = crate::dsm::api::STORAGE;
+        assert_eq!(s.call(storage, "load_info", &[]).await, denied(storage));
+        granted.store(true, SeqCst);
+        assert!(s.call(storage, "load_info", &[]).await.is_ok());
+        granted.store(false, SeqCst);
+        assert_eq!(s.call(storage, "load_info", &[]).await, denied(storage));
+        assert_eq!(
+            fake.count("login"),
+            3,
+            "a 105 after a success gets its re-login again"
+        );
     }
 
     #[tokio::test]
