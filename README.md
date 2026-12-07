@@ -96,6 +96,7 @@ actions read DSM's storage manager API, which DSM usually only allows for member
 *administrators* group. With a non-admin account those five show `Denied`; the rest work.
 Once DSM has refused the storage API, the plugin believes it for an hour instead of signing
 in again on every poll, so a permission granted in DSM can take up to an hour to show.
+**Save and connect** in the panel checks again at once; pressing a key doesn't.
 
 A wrong password or 2FA code is never retried automatically, so the plugin can't trip
 DSM's auto-block. An empty or malformed 2FA code is never sent at all. If your IP does
