@@ -289,15 +289,22 @@ impl Session {
         Ok(())
     }
 
-    /// (apis, sid, generation), logging in first if there is no session.
-    async fn ensure_login(&self) -> Result<(Arc<ApiMap>, String, u64), DsmError> {
-        let mut st = self.state.lock().await;
+    /// The state, locked, unless the session was closed or a failed login
+    /// blocks it until the user acts.
+    async fn usable_state(&self) -> Result<tokio::sync::MutexGuard<'_, State>, DsmError> {
+        let st = self.state.lock().await;
         if self.closed.load(SeqCst) {
             return Err(DsmError::NotConfigured);
         }
         if let Some(e) = st.blocked {
             return Err(e.into());
         }
+        Ok(st)
+    }
+
+    /// (apis, sid, generation), logging in first if there is no session.
+    async fn ensure_login(&self) -> Result<(Arc<ApiMap>, String, u64), DsmError> {
+        let mut st = self.usable_state().await?;
         self.discover_once(&mut st).await?;
         if st.sid.is_none() {
             self.login(&mut st, None).await?;
@@ -311,13 +318,7 @@ impl Session {
     /// already did (the generation moved on), in which case its sid is reused.
     /// Returns the new sid and, if this call replaced one, the old sid.
     async fn relogin(&self, seen_generation: u64) -> Result<(String, Option<String>), DsmError> {
-        let mut st = self.state.lock().await;
-        if self.closed.load(SeqCst) {
-            return Err(DsmError::NotConfigured);
-        }
-        if let Some(e) = st.blocked {
-            return Err(e.into());
-        }
+        let mut st = self.usable_state().await?;
         let mut superseded = None;
         if st.generation == seen_generation || st.sid.is_none() {
             superseded = st.sid.take();
@@ -737,12 +738,20 @@ mod tests {
         Err(DsmError::Permission { api: api.into() })
     }
 
-    #[tokio::test]
-    async fn a_confirmed_denial_skips_the_relogin_on_the_next_poll() {
+    /// A NAS that answers 105 to every API, after one storage poll: its
+    /// re-login confirmed the denial.
+    async fn denied_once_after_a_relogin() -> (Arc<FakeDsm>, Session) {
         let fake = numbered_sids(|_| Err(105));
         let s = session(&fake);
         let storage = crate::dsm::api::STORAGE;
         assert_eq!(s.call(storage, "load_info", &[]).await, denied(storage));
+        (fake, s)
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_denial_skips_the_relogin_on_the_next_poll() {
+        let (fake, s) = denied_once_after_a_relogin().await;
+        let storage = crate::dsm::api::STORAGE;
         assert_eq!(s.call(storage, "load_info", &[]).await, denied(storage));
         assert_eq!(
             fake.count("login"),
@@ -776,10 +785,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_denial_is_confirmed_again_after_an_hour() {
-        let fake = numbered_sids(|_| Err(105));
-        let s = session(&fake);
+        let (fake, s) = denied_once_after_a_relogin().await;
         let storage = crate::dsm::api::STORAGE;
-        assert_eq!(s.call(storage, "load_info", &[]).await, denied(storage));
         tokio::time::advance(Duration::from_secs(59 * 60)).await;
         assert_eq!(s.call(storage, "load_info", &[]).await, denied(storage));
         assert_eq!(fake.count("login"), 2, "still within the hour");
