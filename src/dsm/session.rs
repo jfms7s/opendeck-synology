@@ -18,6 +18,7 @@ use crate::dsm::transport::Transport;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -110,39 +111,47 @@ impl Session {
         params: &[(&str, &str)],
     ) -> Result<Value, DsmError> {
         let (apis, sid, generation) = self.ensure_login().await?;
-        let info = apis.get(api).ok_or_else(|| DsmError::Api {
-            api: api.into(),
-            code: NO_SUCH_API,
-        })?;
-        let code = match self.request(info, api, method, &sid, params).await? {
+        let info = apis.get(api).ok_or_else(|| api_error(api, NO_SUCH_API))?;
+        let first = self.request(info, api, method, &sid, params).await?;
+        let code = match self.judge_first(api, first) {
+            ControlFlow::Break(done) => return done,
+            ControlFlow::Continue(code) => code,
+        };
+        let (sid, superseded) = self.relogin(generation).await?;
+        if code == NO_PERMISSION {
+            self.logout_superseded(&apis, &sid, superseded).await;
+        }
+        let second = self.request(info, api, method, &sid, params).await?;
+        self.judge_second(api, second)
+    }
+
+    /// Reads the first answer: done (`Break`), or the code that earns the one
+    /// silent re-login (`Continue`).
+    fn judge_first(
+        &self,
+        api: &str,
+        answer: Result<Value, i64>,
+    ) -> ControlFlow<Result<Value, DsmError>, i64> {
+        match answer {
             Ok(data) => {
                 self.forget_denial(api);
-                return Ok(data);
+                ControlFlow::Break(Ok(data))
             }
             // Denied on a fresh login not long ago: believe it this time,
             // rather than sign in and out again on every poll.
             Err(NO_PERMISSION) if self.recently_denied(api) => {
-                return Err(DsmError::Permission { api: api.into() });
+                ControlFlow::Break(Err(DsmError::Permission { api: api.into() }))
             }
-            Err(code) if SESSION_LOST.contains(&code) || code == NO_PERMISSION => code,
-            Err(code) => {
-                return Err(DsmError::Api {
-                    api: api.into(),
-                    code,
-                });
+            Err(code) if SESSION_LOST.contains(&code) || code == NO_PERMISSION => {
+                ControlFlow::Continue(code)
             }
-        };
-        let (sid, superseded) = self.relogin(generation).await?;
-        // After 105 the old session may well still be alive in DSM: end it,
-        // or every backoff period would leave one more behind. (After 106,
-        // 107 or 119 DSM has already ended it.)
-        if code == NO_PERMISSION
-            && let Some(old) = superseded.filter(|old| *old != sid)
-            && let Some(auth) = apis.get(AUTH)
-        {
-            self.send_logout(auth, &old).await;
+            Err(code) => ControlFlow::Break(Err(api_error(api, code))),
         }
-        match self.request(info, api, method, &sid, params).await? {
+    }
+
+    /// Reads the answer after the re-login: a 105 here is a confirmed denial.
+    fn judge_second(&self, api: &str, answer: Result<Value, i64>) -> Result<Value, DsmError> {
+        match answer {
             Ok(data) => {
                 self.forget_denial(api);
                 Ok(data)
@@ -151,10 +160,18 @@ impl Session {
                 self.remember_denial(api);
                 Err(DsmError::Permission { api: api.into() })
             }
-            Err(code) => Err(DsmError::Api {
-                api: api.into(),
-                code,
-            }),
+            Err(code) => Err(api_error(api, code)),
+        }
+    }
+
+    /// After 105 the old session may well still be alive in DSM: end it, or
+    /// every backoff period would leave one more behind. (After 106, 107 or
+    /// 119 DSM has already ended it, so this is only called for 105.)
+    async fn logout_superseded(&self, apis: &ApiMap, sid: &str, superseded: Option<String>) {
+        if let Some(old) = superseded.filter(|old| old != sid)
+            && let Some(auth) = apis.get(AUTH)
+        {
+            self.send_logout(auth, &old).await;
         }
     }
 
@@ -272,15 +289,22 @@ impl Session {
         Ok(())
     }
 
-    /// (apis, sid, generation), logging in first if there is no session.
-    async fn ensure_login(&self) -> Result<(Arc<ApiMap>, String, u64), DsmError> {
-        let mut st = self.state.lock().await;
+    /// The state, locked, unless the session was closed or a failed login
+    /// blocks it until the user acts.
+    async fn usable_state(&self) -> Result<tokio::sync::MutexGuard<'_, State>, DsmError> {
+        let st = self.state.lock().await;
         if self.closed.load(SeqCst) {
             return Err(DsmError::NotConfigured);
         }
         if let Some(e) = st.blocked {
             return Err(e.into());
         }
+        Ok(st)
+    }
+
+    /// (apis, sid, generation), logging in first if there is no session.
+    async fn ensure_login(&self) -> Result<(Arc<ApiMap>, String, u64), DsmError> {
+        let mut st = self.usable_state().await?;
         self.discover_once(&mut st).await?;
         if st.sid.is_none() {
             self.login(&mut st, None).await?;
@@ -294,13 +318,7 @@ impl Session {
     /// already did (the generation moved on), in which case its sid is reused.
     /// Returns the new sid and, if this call replaced one, the old sid.
     async fn relogin(&self, seen_generation: u64) -> Result<(String, Option<String>), DsmError> {
-        let mut st = self.state.lock().await;
-        if self.closed.load(SeqCst) {
-            return Err(DsmError::NotConfigured);
-        }
-        if let Some(e) = st.blocked {
-            return Err(e.into());
-        }
+        let mut st = self.usable_state().await?;
         let mut superseded = None;
         if st.generation == seen_generation || st.sid.is_none() {
             superseded = st.sid.take();
@@ -313,63 +331,89 @@ impl Session {
         let apis = st.apis.clone().expect("discover before login");
         let info = apis.get(AUTH).expect("discover guarantees SYNO.API.Auth");
         let version = info.version.to_string();
-        let c = st.creds.clone();
-        let mut form = vec![
-            ("api", AUTH),
-            ("version", version.as_str()),
-            ("method", "login"),
-            ("account", c.account.as_str()),
-            ("passwd", c.password.as_str()),
-            ("session", SESSION_NAME),
-            ("format", "sid"),
-        ];
-        match (otp, c.did.as_deref()) {
-            (Some(code), _) => form.extend([
-                ("otp_code", code),
-                ("enable_device_token", "yes"),
-                ("device_name", c.device_name.as_str()),
-            ]),
-            (None, Some(did)) => {
-                form.extend([("device_id", did), ("device_name", c.device_name.as_str())])
-            }
-            (None, None) => {}
-        }
+        let creds = st.creds.clone();
+        let form = login_form(&creds, &version, otp);
         match self.transport.call(&info.path, &form).await? {
-            Ok(data) => {
-                let sid = data["sid"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| DsmError::Parse {
-                        api: AUTH.into(),
-                        detail: "login returned no session id".into(),
-                    })?;
-                st.sid = Some(sid.to_string());
-                st.generation += 1;
-                if otp.is_some()
-                    && let Some(did) = data["did"].as_str().filter(|d| !d.is_empty())
-                {
-                    st.creds.did = Some(did.to_string());
-                    (self.on_did)(Some(did.to_string()));
-                }
-                Ok(())
-            }
-            Err(code) => {
-                let Some(err) = AuthError::from_login_code(code) else {
-                    return Err(DsmError::Api {
-                        api: AUTH.into(),
-                        code,
-                    });
-                };
-                if err == AuthError::NeedOtp && otp.is_none() && c.did.is_some() {
-                    // DSM no longer honours the device token we sent.
-                    st.creds.did = None;
-                    (self.on_did)(None);
-                }
-                st.sid = None;
-                st.blocked = Some(err);
-                Err(err.into())
-            }
+            Ok(data) => self.on_login_ok(st, &data, otp.is_some()),
+            Err(code) => self.on_login_error(st, code, otp.is_some(), creds.did.is_some()),
         }
+    }
+
+    /// Keeps the new sid; a device token only comes with a code login.
+    fn on_login_ok(&self, st: &mut State, data: &Value, sent_otp: bool) -> Result<(), DsmError> {
+        let sid = data["sid"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| DsmError::Parse {
+                api: AUTH.into(),
+                detail: "login returned no session id".into(),
+            })?;
+        st.sid = Some(sid.to_string());
+        st.generation += 1;
+        if sent_otp && let Some(did) = data["did"].as_str().filter(|d| !d.is_empty()) {
+            st.creds.did = Some(did.to_string());
+            (self.on_did)(Some(did.to_string()));
+        }
+        Ok(())
+    }
+
+    /// A credentials failure blocks the session until the user acts; any
+    /// other code leaves the state alone.
+    fn on_login_error(
+        &self,
+        st: &mut State,
+        code: i64,
+        sent_otp: bool,
+        sent_did: bool,
+    ) -> Result<(), DsmError> {
+        let Some(err) = AuthError::from_login_code(code) else {
+            return Err(api_error(AUTH, code));
+        };
+        if err == AuthError::NeedOtp && !sent_otp && sent_did {
+            // DSM no longer honours the device token we sent.
+            st.creds.did = None;
+            (self.on_did)(None);
+        }
+        st.sid = None;
+        st.blocked = Some(err);
+        Err(err.into())
+    }
+}
+
+/// The login form: a 2FA code, else the stored device token, else neither.
+fn login_form<'a>(
+    creds: &'a Credentials,
+    version: &'a str,
+    otp: Option<&'a str>,
+) -> Vec<(&'a str, &'a str)> {
+    let mut form = vec![
+        ("api", AUTH),
+        ("version", version),
+        ("method", "login"),
+        ("account", creds.account.as_str()),
+        ("passwd", creds.password.as_str()),
+        ("session", SESSION_NAME),
+        ("format", "sid"),
+    ];
+    match (otp, creds.did.as_deref()) {
+        (Some(code), _) => form.extend([
+            ("otp_code", code),
+            ("enable_device_token", "yes"),
+            ("device_name", creds.device_name.as_str()),
+        ]),
+        (None, Some(did)) => form.extend([
+            ("device_id", did),
+            ("device_name", creds.device_name.as_str()),
+        ]),
+        (None, None) => {}
+    }
+    form
+}
+
+fn api_error(api: &str, code: i64) -> DsmError {
+    DsmError::Api {
+        api: api.into(),
+        code,
     }
 }
 
@@ -412,6 +456,95 @@ mod tests {
         (Arc::new(move |d| l.lock().unwrap().push(d)), log)
     }
 
+    type DidLog = Arc<StdMutex<Vec<Option<String>>>>;
+
+    fn session_over(transport: Arc<dyn Transport>, creds: Credentials) -> (Session, DidLog) {
+        let (on_did, dids) = did_log();
+        (Session::new(transport, creds, on_did), dids)
+    }
+
+    fn session_with(fake: &Arc<FakeDsm>, creds: Credentials) -> (Session, DidLog) {
+        session_over(fake.clone(), creds)
+    }
+
+    /// A session without a device token, whose device tokens nobody checks.
+    fn session(fake: &Arc<FakeDsm>) -> Session {
+        session_with(fake, creds(None)).0
+    }
+
+    /// A NAS where login always fails with `code` and the rest answers `{}`.
+    fn login_refused(code: i64) -> Arc<FakeDsm> {
+        FakeDsm::new(move |r| match get(r, "method").as_deref() {
+            Some("login") => Err(code),
+            _ => Ok(json!({})),
+        })
+    }
+
+    /// A NAS where login gives sid `s1` and everything else answers `reply`.
+    fn signed_in(reply: Result<Value, i64>) -> Arc<FakeDsm> {
+        FakeDsm::new(move |r| match get(r, "method").as_deref() {
+            Some("login") => Ok(json!({ "sid": "s1" })),
+            _ => reply.clone(),
+        })
+    }
+
+    /// A NAS that numbers its sids (`s1`, `s2`, ...), answers logout, and
+    /// answers every other request with `answer(request)`.
+    fn numbered(
+        answer: impl Fn(&Req) -> Result<Value, i64> + Send + Sync + 'static,
+    ) -> Arc<FakeDsm> {
+        let logins = AtomicU32::new(0);
+        FakeDsm::new(move |r| match get(r, "method").as_deref() {
+            Some("login") => Ok(json!({ "sid": format!("s{}", logins.fetch_add(1, SeqCst) + 1) })),
+            Some("logout") => Ok(json!({})),
+            _ => answer(r),
+        })
+    }
+
+    /// `numbered`, answering by the API asked.
+    fn numbered_sids(
+        answer: impl Fn(&str) -> Result<Value, i64> + Send + Sync + 'static,
+    ) -> Arc<FakeDsm> {
+        numbered(move |r| answer(get(r, "api").as_deref().unwrap_or_default()))
+    }
+
+    /// `numbered`, answering by the sid used.
+    fn numbered_sids_by_sid(
+        answer: impl Fn(&str) -> Result<Value, i64> + Send + Sync + 'static,
+    ) -> Arc<FakeDsm> {
+        numbered(move |r| answer(get(r, "_sid").as_deref().unwrap_or_default()))
+    }
+
+    /// The first session expires (119); the second one works.
+    fn first_session_expires() -> Arc<FakeDsm> {
+        numbered_sids_by_sid(|sid| match sid {
+            "s2" => Ok(json!({ "ok": true })),
+            _ => Err(119),
+        })
+    }
+
+    /// Four callers at once on the same `UTILIZATION` call.
+    async fn four_concurrent_calls(s: &Arc<Session>) -> Vec<Result<Value, DsmError>> {
+        let calls = (0..4).map(|_| {
+            let s = s.clone();
+            tokio::spawn(async move { s.call(UTILIZATION, "get", &[]).await })
+        });
+        futures::future::join_all(calls)
+            .await
+            .into_iter()
+            .map(|r| r.unwrap())
+            .collect()
+    }
+
+    /// The `_sid` of every request that used `method`.
+    fn sids_of(fake: &FakeDsm, method: &str) -> Vec<Option<String>> {
+        fake.requests()
+            .iter()
+            .filter(|r| get(r, "method").as_deref() == Some(method))
+            .map(|r| get(r, "_sid"))
+            .collect()
+    }
+
     #[tokio::test]
     async fn logs_in_once_and_reuses_the_sid() {
         let fake = FakeDsm::new(|r| match get(r, "method").as_deref() {
@@ -419,8 +552,7 @@ mod tests {
             _ if get(r, "_sid").as_deref() == Some("s1") => Ok(json!({ "cpu": 1 })),
             _ => Err(119),
         });
-        let (on_did, _) = did_log();
-        let s = Session::new(fake.clone(), creds(None), on_did);
+        let s = session(&fake);
         assert_eq!(
             s.call(UTILIZATION, "get", &[]).await.unwrap(),
             json!({ "cpu": 1 })
@@ -460,8 +592,7 @@ mod tests {
                     _ => Ok(json!({ "ok": true })),
                 },
             );
-        let (on_did, dids) = did_log();
-        let s = Session::new(fake.clone(), creds(None), on_did);
+        let (s, dids) = session_with(&fake, creds(None));
         assert_eq!(
             s.call(UTILIZATION, "get", &[]).await,
             Err(DsmError::Auth(AuthError::NeedOtp))
@@ -500,16 +631,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_otp_submit_that_never_arrives_still_waits_for_a_code() {
-        let fake = FakeDsm::new(|r| match get(r, "method").as_deref() {
-            Some("login") => Err(403),
-            _ => Ok(json!({})),
-        });
-        let (on_did, _) = did_log();
-        let s = Session::new(
-            Arc::new(Drops(fake.clone(), "otp_code")),
-            creds(None),
-            on_did,
-        );
+        let fake = login_refused(403);
+        let (s, _) = session_over(Arc::new(Drops(fake.clone(), "otp_code")), creds(None));
         assert_eq!(
             s.call(UTILIZATION, "get", &[]).await,
             Err(DsmError::Auth(AuthError::NeedOtp))
@@ -536,20 +659,15 @@ mod tests {
             Some("login") => Err(403),
             _ => Ok(json!({ "ok": true })),
         });
-        let (on_did, dids) = did_log();
-        let s = Session::new(fake.clone(), creds(Some("dev-1")), on_did);
+        let (s, dids) = session_with(&fake, creds(Some("dev-1")));
         assert!(s.call(UTILIZATION, "get", &[]).await.is_ok());
         assert!(dids.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn a_rejected_device_token_is_dropped() {
-        let fake = FakeDsm::new(|r| match get(r, "method").as_deref() {
-            Some("login") => Err(403),
-            _ => Ok(json!({})),
-        });
-        let (on_did, dids) = did_log();
-        let s = Session::new(fake.clone(), creds(Some("revoked")), on_did);
+        let fake = login_refused(403);
+        let (s, dids) = session_with(&fake, creds(Some("revoked")));
         assert_eq!(
             s.call(UTILIZATION, "get", &[]).await,
             Err(DsmError::Auth(AuthError::NeedOtp))
@@ -559,12 +677,8 @@ mod tests {
 
     #[tokio::test]
     async fn never_retries_a_wrong_password() {
-        let fake = FakeDsm::new(|r| match get(r, "method").as_deref() {
-            Some("login") => Err(400),
-            _ => Ok(json!({})),
-        });
-        let (on_did, _) = did_log();
-        let s = Session::new(fake.clone(), creds(None), on_did);
+        let fake = login_refused(400);
+        let s = session(&fake);
         for _ in 0..3 {
             assert_eq!(
                 s.call(UTILIZATION, "get", &[]).await,
@@ -576,25 +690,13 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_callers_share_one_relogin() {
-        let logins = Arc::new(AtomicU32::new(0));
-        let l = logins.clone();
-        let fake = FakeDsm::new(move |r| match get(r, "method").as_deref() {
-            Some("login") => Ok(json!({ "sid": format!("s{}", l.fetch_add(1, SeqCst) + 1) })),
-            // The first session expires; the second one works.
-            _ if get(r, "_sid").as_deref() == Some("s2") => Ok(json!({ "ok": true })),
-            _ => Err(119),
-        });
-        let (on_did, _) = did_log();
-        let s = Arc::new(Session::new(fake.clone(), creds(None), on_did));
-        let calls = (0..4).map(|_| {
-            let s = s.clone();
-            tokio::spawn(async move { s.call(UTILIZATION, "get", &[]).await })
-        });
-        for r in futures::future::join_all(calls).await {
-            assert!(r.unwrap().is_ok());
+        let fake = first_session_expires();
+        let s = Arc::new(session(&fake));
+        for r in four_concurrent_calls(&s).await {
+            assert!(r.is_ok());
         }
         assert_eq!(
-            logins.load(SeqCst),
+            fake.count("login"),
             2,
             "initial login + exactly one re-login"
         );
@@ -602,12 +704,8 @@ mod tests {
 
     #[tokio::test]
     async fn persistent_105_is_a_permission_error() {
-        let fake = FakeDsm::new(|r| match get(r, "method").as_deref() {
-            Some("login") => Ok(json!({ "sid": "s1" })),
-            _ => Err(105),
-        });
-        let (on_did, _) = did_log();
-        let s = Session::new(fake.clone(), creds(None), on_did);
+        let fake = signed_in(Err(105));
+        let s = session(&fake);
         assert_eq!(
             s.call(crate::dsm::api::STORAGE, "load_info", &[]).await,
             Err(DsmError::Permission {
@@ -623,52 +721,37 @@ mod tests {
 
     #[tokio::test]
     async fn a_relogin_after_105_logs_out_the_superseded_session() {
-        let logins = Arc::new(AtomicU32::new(0));
-        let l = logins.clone();
-        let fake = FakeDsm::new(move |r| match get(r, "method").as_deref() {
-            Some("login") => Ok(json!({ "sid": format!("s{}", l.fetch_add(1, SeqCst) + 1) })),
-            Some("logout") => Ok(json!({})),
-            _ => Err(105),
-        });
-        let (on_did, _) = did_log();
-        let s = Session::new(fake.clone(), creds(None), on_did);
+        let fake = numbered(|_| Err(105));
+        let s = session(&fake);
         assert!(matches!(
             s.call(crate::dsm::api::STORAGE, "load_info", &[]).await,
             Err(DsmError::Permission { .. })
         ));
-        let logouts: Vec<_> = fake
-            .requests()
-            .into_iter()
-            .filter(|r| get(r, "method").as_deref() == Some("logout"))
-            .map(|r| get(&r, "_sid"))
-            .collect();
-        assert_eq!(logouts, [Some("s1".to_string())], "the replaced sid, only");
-    }
-
-    /// A NAS that numbers its sids (`s1`, `s2`, ...), answers logout, and
-    /// answers every other request with `answer(api)`.
-    fn numbered_sids(
-        answer: impl Fn(&str) -> Result<Value, i64> + Send + Sync + 'static,
-    ) -> Arc<FakeDsm> {
-        let logins = AtomicU32::new(0);
-        FakeDsm::new(move |r| match get(r, "method").as_deref() {
-            Some("login") => Ok(json!({ "sid": format!("s{}", logins.fetch_add(1, SeqCst) + 1) })),
-            Some("logout") => Ok(json!({})),
-            _ => answer(get(r, "api").as_deref().unwrap_or_default()),
-        })
+        assert_eq!(
+            sids_of(&fake, "logout"),
+            [Some("s1".to_string())],
+            "the replaced sid, only"
+        );
     }
 
     fn denied(api: &str) -> Result<Value, DsmError> {
         Err(DsmError::Permission { api: api.into() })
     }
 
-    #[tokio::test]
-    async fn a_confirmed_denial_skips_the_relogin_on_the_next_poll() {
+    /// A NAS that answers 105 to every API, after one storage poll: its
+    /// re-login confirmed the denial.
+    async fn denied_once_after_a_relogin() -> (Arc<FakeDsm>, Session) {
         let fake = numbered_sids(|_| Err(105));
-        let (on_did, _) = did_log();
-        let s = Session::new(fake.clone(), creds(None), on_did);
+        let s = session(&fake);
         let storage = crate::dsm::api::STORAGE;
         assert_eq!(s.call(storage, "load_info", &[]).await, denied(storage));
+        (fake, s)
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_denial_skips_the_relogin_on_the_next_poll() {
+        let (fake, s) = denied_once_after_a_relogin().await;
+        let storage = crate::dsm::api::STORAGE;
         assert_eq!(s.call(storage, "load_info", &[]).await, denied(storage));
         assert_eq!(
             fake.count("login"),
@@ -685,8 +768,7 @@ mod tests {
             UTILIZATION => Ok(json!({ "ok": true })),
             _ => Err(105),
         });
-        let (on_did, _) = did_log();
-        let s = Session::new(fake.clone(), creds(None), on_did);
+        let s = session(&fake);
         assert_eq!(s.call(STORAGE, "load_info", &[]).await, denied(STORAGE));
         assert_eq!(
             s.call(UTILIZATION, "get", &[]).await,
@@ -703,11 +785,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_denial_is_confirmed_again_after_an_hour() {
-        let fake = numbered_sids(|_| Err(105));
-        let (on_did, _) = did_log();
-        let s = Session::new(fake.clone(), creds(None), on_did);
+        let (fake, s) = denied_once_after_a_relogin().await;
         let storage = crate::dsm::api::STORAGE;
-        assert_eq!(s.call(storage, "load_info", &[]).await, denied(storage));
         tokio::time::advance(Duration::from_secs(59 * 60)).await;
         assert_eq!(s.call(storage, "load_info", &[]).await, denied(storage));
         assert_eq!(fake.count("login"), 2, "still within the hour");
@@ -729,8 +808,7 @@ mod tests {
                 Err(105)
             }
         });
-        let (on_did, _) = did_log();
-        let s = Session::new(fake.clone(), creds(None), on_did);
+        let s = session(&fake);
         let storage = crate::dsm::api::STORAGE;
         assert_eq!(s.call(storage, "load_info", &[]).await, denied(storage));
         granted.store(true, SeqCst);
@@ -755,8 +833,7 @@ mod tests {
                 "s2" if e.load(SeqCst) => Err(lost),
                 _ => Err(105),
             });
-            let (on_did, _) = did_log();
-            let s = Session::new(fake.clone(), creds(None), on_did);
+            let s = session(&fake);
             let storage = crate::dsm::api::STORAGE;
             assert_eq!(s.call(storage, "load_info", &[]).await, denied(storage));
             expired.store(true, SeqCst);
@@ -769,41 +846,18 @@ mod tests {
         }
     }
 
-    /// `numbered_sids`, answering every other request by its sid.
-    fn numbered_sids_by_sid(
-        answer: impl Fn(&str) -> Result<Value, i64> + Send + Sync + 'static,
-    ) -> Arc<FakeDsm> {
-        let logins = AtomicU32::new(0);
-        FakeDsm::new(move |r| match get(r, "method").as_deref() {
-            Some("login") => Ok(json!({ "sid": format!("s{}", logins.fetch_add(1, SeqCst) + 1) })),
-            Some("logout") => Ok(json!({})),
-            _ => answer(get(r, "_sid").as_deref().unwrap_or_default()),
-        })
-    }
-
     #[tokio::test]
     async fn a_relogin_after_a_lost_session_sends_no_logout() {
-        let logins = Arc::new(AtomicU32::new(0));
-        let l = logins.clone();
-        let fake = FakeDsm::new(move |r| match get(r, "method").as_deref() {
-            Some("login") => Ok(json!({ "sid": format!("s{}", l.fetch_add(1, SeqCst) + 1) })),
-            _ if get(r, "_sid").as_deref() == Some("s2") => Ok(json!({ "ok": true })),
-            _ => Err(119),
-        });
-        let (on_did, _) = did_log();
-        let s = Session::new(fake.clone(), creds(None), on_did);
+        let fake = first_session_expires();
+        let s = session(&fake);
         assert!(s.call(UTILIZATION, "get", &[]).await.is_ok());
         assert_eq!(fake.count("logout"), 0, "DSM already ended that session");
     }
 
     #[tokio::test]
     async fn other_error_codes_surface_as_api_errors() {
-        let fake = FakeDsm::new(|r| match get(r, "method").as_deref() {
-            Some("login") => Ok(json!({ "sid": "s1" })),
-            _ => Err(117),
-        });
-        let (on_did, _) = did_log();
-        let s = Session::new(fake.clone(), creds(None), on_did);
+        let fake = signed_in(Err(117));
+        let s = session(&fake);
         assert_eq!(
             s.call(UTILIZATION, "get", &[]).await,
             Err(DsmError::Api {
@@ -816,12 +870,8 @@ mod tests {
 
     #[tokio::test]
     async fn logout_ends_the_session() {
-        let fake = FakeDsm::new(|r| match get(r, "method").as_deref() {
-            Some("login") => Ok(json!({ "sid": "s1" })),
-            _ => Ok(json!({})),
-        });
-        let (on_did, _) = did_log();
-        let s = Session::new(fake.clone(), creds(None), on_did);
+        let fake = signed_in(Ok(json!({})));
+        let s = session(&fake);
         s.call(UTILIZATION, "get", &[]).await.unwrap();
         s.logout().await;
         let last = fake.requests().pop().unwrap();
@@ -831,12 +881,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_logged_out_session_never_signs_in_again() {
-        let fake = FakeDsm::new(|r| match get(r, "method").as_deref() {
-            Some("login") => Ok(json!({ "sid": "s1" })),
-            _ => Ok(json!({ "ok": true })),
-        });
-        let (on_did, _) = did_log();
-        let s = Session::new(fake.clone(), creds(None), on_did);
+        let fake = signed_in(Ok(json!({ "ok": true })));
+        let s = session(&fake);
         s.call(UTILIZATION, "get", &[]).await.unwrap();
         s.logout().await;
         // A request that was still on its way when the connection was
@@ -852,12 +898,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_code_that_cannot_be_one_never_reaches_dsm() {
-        let fake = FakeDsm::new(|r| match get(r, "method").as_deref() {
-            Some("login") => Err(403),
-            _ => Ok(json!({})),
-        });
-        let (on_did, _) = did_log();
-        let s = Session::new(fake.clone(), creds(None), on_did);
+        let fake = login_refused(403);
+        let s = session(&fake);
         assert_eq!(
             s.call(UTILIZATION, "get", &[]).await,
             Err(DsmError::Auth(AuthError::NeedOtp))
@@ -889,8 +931,7 @@ mod tests {
             Some("login") => Ok(json!({ "sid": "s1" })),
             _ => Ok(json!({ "ok": true })),
         });
-        let (on_did, _) = did_log();
-        let s = Session::new(fake.clone(), creds(None), on_did);
+        let s = session(&fake);
         assert!(s.call(UTILIZATION, "get", &[]).await.is_ok());
         assert_eq!(s.submit_otp("999999").await, Ok(()));
         assert_eq!(fake.count("login"), 1, "no second login");
@@ -911,14 +952,9 @@ mod tests {
             Some("login") => Err(400),
             _ => Err(119),
         });
-        let (on_did, _) = did_log();
-        let s = Arc::new(Session::new(fake.clone(), creds(None), on_did));
-        let calls = (0..4).map(|_| {
-            let s = s.clone();
-            tokio::spawn(async move { s.call(UTILIZATION, "get", &[]).await })
-        });
-        for r in futures::future::join_all(calls).await {
-            assert_eq!(r.unwrap(), Err(DsmError::Auth(AuthError::BadCredentials)));
+        let s = Arc::new(session(&fake));
+        for r in four_concurrent_calls(&s).await {
+            assert_eq!(r, Err(DsmError::Auth(AuthError::BadCredentials)));
         }
         assert_eq!(
             fake.count("login"),
@@ -947,12 +983,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn logout_gives_up_after_a_second_even_while_a_login_hangs() {
         let fake = FakeDsm::new(|_| Ok(json!({})));
-        let (on_did, _) = did_log();
-        let s = Arc::new(Session::new(
-            Arc::new(Hangs(fake, "login")),
-            creds(None),
-            on_did,
-        ));
+        let (s, _) = session_over(Arc::new(Hangs(fake, "login")), creds(None));
+        let s = Arc::new(s);
         let busy = s.clone();
         tokio::spawn(async move { busy.call(UTILIZATION, "get", &[]).await });
         tokio::task::yield_now().await;
@@ -963,20 +995,91 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_hanging_logout_of_a_superseded_session_costs_at_most_a_second() {
-        let logins = Arc::new(AtomicU32::new(0));
-        let l = logins.clone();
-        let fake = FakeDsm::new(move |r| match get(r, "method").as_deref() {
-            Some("login") => Ok(json!({ "sid": format!("s{}", l.fetch_add(1, SeqCst) + 1) })),
-            _ => Err(105),
-        });
-        let (on_did, _) = did_log();
-        let s = Session::new(Arc::new(Hangs(fake, "logout")), creds(None), on_did);
+        let fake = numbered(|_| Err(105));
+        let (s, _) = session_over(Arc::new(Hangs(fake, "logout")), creds(None));
         let t0 = tokio::time::Instant::now();
         assert!(matches!(
             s.call(crate::dsm::api::STORAGE, "load_info", &[]).await,
             Err(DsmError::Permission { .. })
         ));
         assert_eq!(t0.elapsed(), Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_api_is_an_api_error() {
+        let fake = signed_in(Ok(json!({})));
+        let s = session(&fake);
+        assert_eq!(
+            s.call("SYNO.Nope", "get", &[]).await,
+            Err(DsmError::Api {
+                api: "SYNO.Nope".into(),
+                code: NO_SUCH_API
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_relogin_that_meets_another_error_surfaces_it() {
+        // The same sid again after the re-login: still 119, no third try.
+        let fake = signed_in(Err(119));
+        let s = session(&fake);
+        assert_eq!(
+            s.call(UTILIZATION, "get", &[]).await,
+            Err(DsmError::Api {
+                api: UTILIZATION.into(),
+                code: 119
+            })
+        );
+        assert_eq!(fake.count("login"), 2);
+    }
+
+    #[tokio::test]
+    async fn a_login_answer_without_a_sid_is_a_parse_error() {
+        for answer in [json!({}), json!({ "sid": "" })] {
+            let fake = FakeDsm::new(move |r| match get(r, "method").as_deref() {
+                Some("login") => Ok(answer.clone()),
+                _ => Ok(json!({})),
+            });
+            let (s, dids) = session_with(&fake, creds(None));
+            assert!(matches!(
+                s.call(UTILIZATION, "get", &[]).await,
+                Err(DsmError::Parse { .. })
+            ));
+            assert!(dids.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_login_code_that_is_not_a_credentials_error_blocks_nothing() {
+        let fake = login_refused(405);
+        let (s, dids) = session_with(&fake, creds(Some("dev-1")));
+        let expected = Err(DsmError::Api {
+            api: AUTH.into(),
+            code: 405,
+        });
+        assert_eq!(s.call(UTILIZATION, "get", &[]).await, expected);
+        assert_eq!(s.call(UTILIZATION, "get", &[]).await, expected);
+        assert_eq!(fake.count("login"), 2, "not remembered as blocked");
+        assert!(dids.lock().unwrap().is_empty(), "device token kept");
+    }
+
+    #[tokio::test]
+    async fn a_device_token_sent_with_the_login_carries_the_device_name() {
+        let fake = FakeDsm::new(|r| match get(r, "method").as_deref() {
+            Some("login") => Ok(json!({ "sid": "s1", "did": "ignored" })),
+            _ => Ok(json!({})),
+        });
+        let (s, dids) = session_with(&fake, creds(Some("dev-1")));
+        s.call(UTILIZATION, "get", &[]).await.unwrap();
+        let login = &fake.requests()[1];
+        assert_eq!(get(login, "device_id").as_deref(), Some("dev-1"));
+        assert_eq!(get(login, "device_name").as_deref(), Some("OpenDeck-desk"));
+        assert_eq!(get(login, "otp_code"), None);
+        assert_eq!(get(login, "enable_device_token"), None);
+        assert!(
+            dids.lock().unwrap().is_empty(),
+            "no code sent, no new token"
+        );
     }
 
     #[test]
