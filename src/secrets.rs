@@ -256,28 +256,12 @@ impl Vault {
     /// under the new one; a move out of the settings file applies only if
     /// the file still holds the value that was moved.
     pub fn apply(&self, g: &mut GlobalSettings, w: Written) {
-        let Written {
-            scope,
-            which,
-            value,
-            result,
-            from_file,
-        } = w;
-        let memory = which.memory(self);
-        if g.connection.secret_scope() != scope {
-            log::info!("the connection changed while the keyring stored the {which:?}");
-            // The keyring now holds the newest value for that connection.
-            if result.is_ok() && self.in_memory(which, &scope).is_some() {
-                *memory.lock().unwrap() = None;
-            }
+        if g.connection.secret_scope() != w.scope {
+            self.settle_left_connection(&w);
             return;
         }
-        if from_file
-            && Self::fallback_for(g)
-                .cloned()
-                .and_then(|mut f| which.slot(&mut f).take())
-                != value
-        {
+        let which = w.which;
+        if w.from_file && Self::file_copy(g, which) != w.value {
             log::info!("the settings file changed while its {which:?} moved to the keyring");
             return;
         }
@@ -288,9 +272,49 @@ impl Vault {
         let fallback = g
             .fallback_secrets
             .get_or_insert_with(FallbackSecrets::default);
-        fallback.scope = Some(scope.clone());
-        let slot = which.slot(fallback);
-        *memory.lock().unwrap() = None;
+        fallback.scope = Some(w.scope.clone());
+        *which.memory(self).lock().unwrap() = None;
+        self.place(which.slot(fallback), w);
+        if g.fallback_secrets
+            .as_ref()
+            .is_some_and(|f| f.password.is_none() && f.did.is_none())
+        {
+            g.fallback_secrets = None;
+        }
+    }
+
+    /// The settings-file copy of a secret for the current connection.
+    fn file_copy(g: &GlobalSettings, which: Secret) -> Option<String> {
+        Self::fallback_for(g)
+            .cloned()
+            .and_then(|mut f| which.slot(&mut f).take())
+    }
+
+    /// A write that finished after the settings moved to another connection:
+    /// nothing is filed, and a memory copy for its scope is dropped if the
+    /// keyring took the value.
+    fn settle_left_connection(&self, w: &Written) {
+        log::info!(
+            "the connection changed while the keyring stored the {:?}",
+            w.which
+        );
+        // The keyring now holds the newest value for that connection.
+        if w.result.is_ok() && self.in_memory(w.which, &w.scope).is_some() {
+            *w.which.memory(self).lock().unwrap() = None;
+        }
+    }
+
+    /// Files a finished write where it ended up: nowhere (the keyring has
+    /// it), the settings-file `slot`, or the memory copy.
+    fn place(&self, slot: &mut Option<String>, w: Written) {
+        let Written {
+            scope,
+            which,
+            value,
+            result,
+            from_file,
+        } = w;
+        let memory = which.memory(self);
         match (result, which) {
             (Ok(()), _) => *slot = None,
             // Moving a file password: on a refusal it stays in the file, the
@@ -317,12 +341,6 @@ impl Vault {
                 *memory.lock().unwrap() = value.map(|v| (scope, v));
             }
         }
-        if g.fallback_secrets
-            .as_ref()
-            .is_some_and(|f| f.password.is_none() && f.did.is_none())
-        {
-            g.fallback_secrets = None;
-        }
     }
 
     /// Brings stored secrets up to date for the connection in `g`, a
@@ -338,6 +356,13 @@ impl Vault {
     /// Only calls the keyring: the returned moves out of the settings file
     /// go to `apply`, against the settings as they are by then.
     pub async fn migrate(&self, g: &GlobalSettings) -> Vec<Written> {
+        let moved = self.move_file_secrets(g).await;
+        self.move_legacy_secrets(g).await;
+        moved
+    }
+
+    /// Writes the settings-file secrets for `g`'s connection to the keyring.
+    async fn move_file_secrets(&self, g: &GlobalSettings) -> Vec<Written> {
         let scope = g.connection.secret_scope();
         let fallback = Self::fallback_for(g).cloned().unwrap_or_default();
         let mut moved = Vec::new();
@@ -353,55 +378,59 @@ impl Vault {
                 });
             }
         }
+        moved
+    }
+
+    /// Moves keyring entries from the pre-0.3 `account@host` scope, once per
+    /// scope and run, HTTPS only.
+    async fn move_legacy_secrets(&self, g: &GlobalSettings) {
+        let scope = g.connection.secret_scope();
         if !g.connection.https || self.legacy_checked.lock().unwrap().contains(&scope) {
-            return moved;
+            return;
         }
         let legacy = g.connection.legacy_secret_scope();
         // Only a lookup that got an answer for both secrets is settled; an
         // unreadable keyring is asked again on the next connect.
         let mut settled = true;
         for which in [Secret::Password, Secret::Did] {
-            let (new_key, old_key) = (which.key(&scope), which.key(&legacy));
-            // A memory copy replaced whatever the old entry holds (for this
-            // run only: not settled).
-            if self.in_memory(which, &scope).is_some() {
-                settled = false;
-                continue;
-            }
-            match self.get(new_key.clone()).await {
-                Ok(None) => {}
-                Ok(Some(_)) => continue,
-                Err(_) => {
-                    settled = false;
-                    continue;
-                }
-            }
-            let v = match self.get(old_key.clone()).await {
-                Ok(Some(v)) => v,
-                Ok(None) => continue,
-                Err(_) => {
-                    settled = false;
-                    continue;
-                }
-            };
-            if self.set(new_key, Some(v)).await.is_err() {
-                settled = false;
-            } else {
-                match self.set(old_key, None).await {
-                    Ok(()) => {
-                        log::info!("moved the saved {which:?} to the new keyring entry name")
-                    }
-                    Err(e) => log::warn!(
-                        "copied the saved {which:?} to the new keyring entry name, \
-                         but couldn't delete the old one: {e}"
-                    ),
-                }
-            }
+            settled &= self.move_legacy(which, &scope, &legacy).await;
         }
         if settled {
             self.legacy_checked.lock().unwrap().insert(scope);
         }
-        moved
+    }
+
+    /// Moves one secret from the `legacy` scope to `scope`. Returns whether
+    /// it is settled: not for a memory copy, an unreadable entry or a failed
+    /// copy, which are looked at again on the next connect.
+    async fn move_legacy(&self, which: Secret, scope: &str, legacy: &str) -> bool {
+        let (new_key, old_key) = (which.key(scope), which.key(legacy));
+        // A memory copy replaced whatever the old entry holds (for this
+        // run only: not settled).
+        if self.in_memory(which, scope).is_some() {
+            return false;
+        }
+        match self.get(new_key.clone()).await {
+            Ok(None) => {}
+            Ok(Some(_)) => return true,
+            Err(_) => return false,
+        }
+        let v = match self.get(old_key.clone()).await {
+            Ok(Some(v)) => v,
+            Ok(None) => return true,
+            Err(_) => return false,
+        };
+        if self.set(new_key, Some(v)).await.is_err() {
+            return false;
+        }
+        match self.set(old_key, None).await {
+            Ok(()) => log::info!("moved the saved {which:?} to the new keyring entry name"),
+            Err(e) => log::warn!(
+                "copied the saved {which:?} to the new keyring entry name, \
+                 but couldn't delete the old one: {e}"
+            ),
+        }
+        true
     }
 }
 
@@ -514,6 +543,16 @@ struct Gate {
 
 #[cfg(test)]
 impl MemoryStore {
+    fn with_entries(self, entries: &[(&str, &str)]) -> Self {
+        for (k, v) in entries {
+            self.map
+                .lock()
+                .unwrap()
+                .insert(k.to_string(), v.to_string());
+        }
+        self
+    }
+
     /// Behaves like a machine without a usable keyring.
     pub fn broken() -> Self {
         Self {
@@ -530,10 +569,7 @@ impl MemoryStore {
             unreadable: true.into(),
             ..Self::default()
         };
-        for (k, v) in entries {
-            s.map.lock().unwrap().insert(k.to_string(), v.to_string());
-        }
-        s
+        s.with_entries(entries)
     }
 
     /// A keyring that holds `entries` but whose reads wait until
@@ -541,10 +577,7 @@ impl MemoryStore {
     pub fn gated(entries: &[(&str, &str)]) -> Self {
         let s = Self::default();
         *s.gate.closed.lock().unwrap() = true;
-        for (k, v) in entries {
-            s.map.lock().unwrap().insert(k.to_string(), v.to_string());
-        }
-        s
+        s.with_entries(entries)
     }
 
     /// Answers the prompt: waiting and later reads go through.
@@ -560,10 +593,7 @@ impl MemoryStore {
             read_only: true,
             ..Self::default()
         };
-        for (k, v) in entries {
-            s.map.lock().unwrap().insert(k.to_string(), v.to_string());
-        }
-        s
+        s.with_entries(entries)
     }
 
     /// A keyring that holds `entries` but refuses every read and write until
@@ -573,10 +603,7 @@ impl MemoryStore {
             refusing: true.into(),
             ..Self::default()
         };
-        for (k, v) in entries {
-            s.map.lock().unwrap().insert(k.to_string(), v.to_string());
-        }
-        s
+        s.with_entries(entries)
     }
 
     pub fn set_refusing(&self, refusing: bool) {
@@ -733,6 +760,14 @@ impl SecretStore for MemoryStore {
 mod tests {
     use super::*;
 
+    fn read_on_a_thread(
+        s: &Arc<MemoryStore>,
+        key: &'static str,
+    ) -> std::thread::JoinHandle<Result<Option<String>, StoreError>> {
+        let s = s.clone();
+        std::thread::spawn(move || s.get(key))
+    }
+
     #[test]
     fn keys_are_scoped_per_connection() {
         assert_eq!(
@@ -758,10 +793,7 @@ mod tests {
     #[test]
     fn a_gated_store_holds_reads_until_opened() {
         let s = Arc::new(MemoryStore::gated(&[("k", "v")]));
-        let reader = {
-            let s = s.clone();
-            std::thread::spawn(move || s.get("k"))
-        };
+        let reader = read_on_a_thread(&s, "k");
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(!reader.is_finished(), "the read waits for the gate");
         s.open_gate();
@@ -776,10 +808,7 @@ mod tests {
         s.gate_key("a", 1);
         assert_eq!(s.get("a"), Ok(Some("1".into())), "the first read passes");
         assert_eq!(s.get("b"), Ok(Some("2".into())), "other keys are free");
-        let reader = {
-            let s = s.clone();
-            std::thread::spawn(move || s.get("a"))
-        };
+        let reader = read_on_a_thread(&s, "a");
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(!reader.is_finished(), "the second read waits");
         s.open_key("a");
@@ -792,10 +821,7 @@ mod tests {
         let s = Arc::new(MemoryStore::default());
         s.set("a", Some("1")).unwrap();
         s.gate_key("a", 0);
-        let reader = {
-            let s = s.clone();
-            std::thread::spawn(move || s.get("a"))
-        };
+        let reader = read_on_a_thread(&s, "a");
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(!reader.is_finished());
         s.deny_key("a");
@@ -922,6 +948,228 @@ mod tests {
             g.fallback_secrets.and_then(|f| f.password),
             Some("pw".into())
         );
+    }
+
+    fn other_nas() -> crate::settings::Connection {
+        crate::settings::Connection {
+            host: "other.lan".into(),
+            ..nas()
+        }
+    }
+
+    const LEGACY_PASSWORD: &str = "jf@nas.lan/password";
+    const LEGACY_DID: &str = "jf@nas.lan/did";
+
+    fn new_password() -> String {
+        password_key(&nas().secret_scope())
+    }
+
+    fn new_did() -> String {
+        did_key(&nas().secret_scope())
+    }
+
+    /// A refusing keyring, and `nas()`'s settings after `password` was
+    /// written: the keyring refused it, so it is held in memory only.
+    async fn password_in_memory(password: &str) -> (Arc<MemoryStore>, Vault, GlobalSettings) {
+        let store = Arc::new(MemoryStore::refusing(&[]));
+        let vault = Vault::new(store.clone());
+        let mut g = settings_with(nas());
+        vault
+            .write(&mut g, Secret::Password, Some(password.into()))
+            .await;
+        (store, vault, g)
+    }
+
+    /// Writes "new" for `nas()` and applies it after the settings moved on
+    /// to another connection: nothing is filed under that one.
+    async fn store_new_password_after_leaving(vault: &Vault) {
+        let written = vault
+            .store(nas().secret_scope(), Secret::Password, Some("new".into()))
+            .await;
+        let mut elsewhere = settings_with(other_nas());
+        vault.apply(&mut elsewhere, written);
+        assert_eq!(elsewhere.fallback_secrets, None, "nothing filed under it");
+    }
+
+    #[tokio::test]
+    async fn a_finished_write_for_a_left_connection_clears_its_memory_copy() {
+        let (store, vault, g) = password_in_memory("old").await;
+        // The keyring takes the next write, but the user has moved on.
+        store.set_refusing(false);
+        store_new_password_after_leaving(&vault).await;
+        assert_eq!(
+            vault.read(&g, Secret::Password).await,
+            Ok(Some(("new".into(), Stored::Keyring))),
+            "the memory copy no longer shadows the keyring"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_for_a_left_connection_keeps_its_memory_copy() {
+        let (_store, vault, g) = password_in_memory("old").await;
+        store_new_password_after_leaving(&vault).await;
+        assert_eq!(
+            vault.read(&g, Secret::Password).await,
+            Ok(Some(("old".into(), Stored::Memory)))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_move_out_of_the_settings_file_is_dropped_if_the_file_changed_meanwhile() {
+        let vault = Vault::new(Arc::new(MemoryStore::default()));
+        let mut g = settings_with(nas());
+        g.fallback_secrets = Some(FallbackSecrets {
+            password: Some("old".into()),
+            ..FallbackSecrets::default()
+        });
+        let moved = vault.migrate(&g).await;
+        assert_eq!(moved.len(), 1);
+        // The user saved a different file password while the keyring worked.
+        g.fallback_secrets = Some(FallbackSecrets {
+            password: Some("newer".into()),
+            ..FallbackSecrets::default()
+        });
+        for w in moved {
+            vault.apply(&mut g, w);
+        }
+        assert_eq!(
+            g.fallback_secrets.and_then(|f| f.password),
+            Some("newer".into()),
+            "the newer file copy is left alone"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_device_token_is_kept_in_memory_never_in_the_file() {
+        let vault = Vault::new(Arc::new(MemoryStore::refusing(&[])));
+        let mut g = settings_with(nas());
+        vault.write(&mut g, Secret::Did, Some("dev".into())).await;
+        assert_eq!(g.fallback_secrets, None);
+        assert_eq!(
+            vault.read(&g, Secret::Did).await,
+            Ok(Some(("dev".into(), Stored::Memory)))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_legacy_keyring_entry_moves_to_the_new_scope_and_the_old_one_is_deleted() {
+        let store = Arc::new(MemoryStore::default());
+        store.set(LEGACY_PASSWORD, Some("pw")).unwrap();
+        store.set(LEGACY_DID, Some("dev")).unwrap();
+        let vault = Vault::new(store.clone());
+        let g = settings_with(nas());
+        assert!(vault.migrate(&g).await.is_empty());
+        assert_eq!(
+            *store.reads.lock().unwrap(),
+            [
+                new_password(),
+                LEGACY_PASSWORD.to_string(),
+                new_did(),
+                LEGACY_DID.to_string()
+            ],
+            "new key first, then the old, password before token"
+        );
+        vault.migrate(&g).await;
+        assert_eq!(store.reads(), 4, "settled: not looked up again");
+        assert_eq!(store.keys(), [new_did(), new_password()]);
+        assert_eq!(store.get(&new_password()), Ok(Some("pw".into())));
+        assert_eq!(store.get(&new_did()), Ok(Some("dev".into())));
+    }
+
+    #[tokio::test]
+    async fn a_legacy_entry_is_left_alone_when_the_new_scope_already_has_a_value() {
+        let store = Arc::new(MemoryStore::default());
+        store.set(LEGACY_PASSWORD, Some("old")).unwrap();
+        store.set(&new_password(), Some("new")).unwrap();
+        let vault = Vault::new(store.clone());
+        let g = settings_with(nas());
+        vault.migrate(&g).await;
+        assert_eq!(store.reads_of(LEGACY_PASSWORD), 0, "never even read");
+        let reads = store.reads();
+        vault.migrate(&g).await;
+        assert_eq!(store.reads(), reads, "settled");
+        assert_eq!(store.get(&new_password()), Ok(Some("new".into())));
+        assert_eq!(store.get(LEGACY_PASSWORD), Ok(Some("old".into())));
+    }
+
+    #[tokio::test]
+    async fn no_legacy_entry_counts_as_settled() {
+        let store = Arc::new(MemoryStore::default());
+        let vault = Vault::new(store.clone());
+        let g = settings_with(nas());
+        vault.migrate(&g).await;
+        assert_eq!(store.reads(), 4);
+        vault.migrate(&g).await;
+        assert_eq!(store.reads(), 4, "settled");
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_keyring_leaves_the_legacy_lookup_unsettled() {
+        let store = Arc::new(MemoryStore::unreadable(&[(LEGACY_PASSWORD, "pw")]));
+        let vault = Vault::new(store.clone());
+        let g = settings_with(nas());
+        vault.migrate(&g).await;
+        let reads = store.reads();
+        assert_eq!(reads, 2, "one failed read per secret");
+        store.set_readable(true);
+        vault.migrate(&g).await;
+        assert_eq!(store.get(&new_password()), Ok(Some("pw".into())));
+        assert!(store.reads() > reads, "asked again");
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_old_entry_leaves_the_legacy_lookup_unsettled() {
+        let store = Arc::new(MemoryStore::default());
+        store.set(LEGACY_PASSWORD, Some("pw")).unwrap();
+        store.gate_key(LEGACY_PASSWORD, 0);
+        store.deny_key(LEGACY_PASSWORD);
+        let vault = Vault::new(store.clone());
+        let g = settings_with(nas());
+        vault.migrate(&g).await;
+        assert_eq!(store.get(&new_password()), Ok(None));
+        let reads = store.reads_of(LEGACY_PASSWORD);
+        vault.migrate(&g).await;
+        assert_eq!(store.reads_of(LEGACY_PASSWORD), reads + 1, "asked again");
+    }
+
+    #[tokio::test]
+    async fn a_failed_copy_keeps_the_old_entry_and_is_tried_again() {
+        let store = Arc::new(MemoryStore::read_only(&[(LEGACY_PASSWORD, "pw")]));
+        let vault = Vault::new(store.clone());
+        let g = settings_with(nas());
+        vault.migrate(&g).await;
+        assert_eq!(store.keys(), [LEGACY_PASSWORD]);
+        let reads = store.reads_of(LEGACY_PASSWORD);
+        vault.migrate(&g).await;
+        assert_eq!(store.reads_of(LEGACY_PASSWORD), reads + 1, "tried again");
+    }
+
+    #[tokio::test]
+    async fn a_memory_password_skips_its_legacy_entry_and_leaves_the_lookup_unsettled() {
+        let (store, vault, g) = password_in_memory("mem").await;
+        store.set_refusing(false);
+        store.set(LEGACY_PASSWORD, Some("old")).unwrap();
+        vault.migrate(&g).await;
+        assert_eq!(store.reads_of(&new_password()), 0, "skipped");
+        assert_eq!(store.reads_of(LEGACY_PASSWORD), 0, "skipped");
+        vault.migrate(&g).await;
+        assert_eq!(store.reads_of(&new_did()), 2, "the lookup runs again");
+        assert_eq!(store.get(LEGACY_PASSWORD), Ok(Some("old".into())));
+        assert_eq!(store.get(&new_password()), Ok(None));
+    }
+
+    #[tokio::test]
+    async fn the_legacy_lookup_never_runs_over_plain_http() {
+        let store = Arc::new(MemoryStore::default());
+        store.set(LEGACY_PASSWORD, Some("pw")).unwrap();
+        let vault = Vault::new(store.clone());
+        let g = settings_with(crate::settings::Connection {
+            https: false,
+            ..nas()
+        });
+        vault.migrate(&g).await;
+        assert_eq!(store.reads(), 0);
+        assert_eq!(store.keys(), [LEGACY_PASSWORD]);
     }
 
     /// Talks to the real system keyring (Secret Service or the Keychain).
