@@ -245,79 +245,90 @@ fn next_due<T>(reg: &Registry<T>, st: &PollState<T>, interval: Duration) -> Opti
     }
 }
 
+/// What the loop does next, as decided under the registry lock.
+enum Step<T> {
+    /// Poll now, on this connection (`generation`).
+    Poll(Fetch<T>, u64),
+    /// Nothing due yet: sleep until then (or a wake-up).
+    SleepUntil(Instant),
+    /// Nothing to do until a wake-up (no connection, or an error only the
+    /// user can fix).
+    Wait,
+    /// Nobody is subscribed any more.
+    Stop,
+}
+
+/// Plans the next step. Every wake-up (a key appearing or leaving, a new
+/// interval) only re-plans; a poll happens when one is due, forced, or the
+/// connection changed.
+fn plan<T>(inner: &Inner<T>) -> Step<T> {
+    let mut reg = inner.registry.lock().unwrap();
+    if reg.subscribers.is_empty() {
+        reg.running = false;
+        return Step::Stop;
+    }
+    let interval = inner.default_interval;
+    let force = std::mem::take(&mut reg.force);
+    let due = if force {
+        Some(Instant::now())
+    } else {
+        next_due(&reg, &inner.tx.borrow(), interval)
+    };
+    match (reg.fetch.clone(), due) {
+        (Some(fetch), Some(due)) if due <= Instant::now() => {
+            reg.last_attempt = Some(Instant::now());
+            Step::Poll(fetch, reg.generation)
+        }
+        (None, _) | (Some(_), None) => Step::Wait,
+        (Some(_), Some(due)) => Step::SleepUntil(due),
+    }
+}
+
+/// Publishes a request's result, unless the connection changed meanwhile.
+fn publish<T>(inner: &Inner<T>, generation: u64, result: Result<T, DsmError>) {
+    // Check and publish under one guard: a `set_fetch` can't slip in
+    // between and have its empty state overwritten by this old result.
+    let mut reg = inner.registry.lock().unwrap();
+    if reg.generation != generation {
+        return; // the connection changed mid-request; discard
+    }
+    // A press while this request was in flight is answered by it, if it
+    // succeeded: don't poll again right away. A press during a failed or
+    // discarded request keeps its `force`, so it retries at once instead
+    // of waiting out the backoff.
+    if result.is_ok() {
+        reg.force = false;
+        reg.last_ok = Some(Instant::now());
+    }
+    inner.tx.send_modify(|st| match result {
+        Ok(v) => {
+            *st = PollState {
+                value: Some(Arc::new(v)),
+                error: None,
+                failures: 0,
+            }
+        }
+        Err(e) => {
+            st.failures += 1;
+            st.error = Some(e);
+        }
+    });
+}
+
 async fn run<T: Send + Sync + 'static>(inner: Arc<Inner<T>>) {
     let _running = Running(&inner);
     loop {
-        // Every wake-up (a key appearing or leaving, a new interval) only
-        // re-plans; a poll happens when one is due, forced, or the
-        // connection changed.
-        let plan = {
-            let mut reg = inner.registry.lock().unwrap();
-            if reg.subscribers.is_empty() {
-                reg.running = false;
-                return;
-            }
-            let interval = inner.default_interval;
-            let force = std::mem::take(&mut reg.force);
-            let due = if force {
-                Some(Instant::now())
-            } else {
-                next_due(&reg, &inner.tx.borrow(), interval)
-            };
-            match (reg.fetch.clone(), due) {
-                (Some(fetch), Some(due)) if due <= Instant::now() => {
-                    reg.last_attempt = Some(Instant::now());
-                    Ok((fetch, reg.generation))
-                }
-                (None, _) => Err(None),
-                (Some(_), due) => Err(due),
-            }
-        };
-        let (fetch, generation) = match plan {
-            Ok(p) => p,
-            Err(Some(due)) => {
+        match plan(&inner) {
+            Step::Stop => return,
+            Step::Wait => inner.wake.notified().await,
+            Step::SleepUntil(due) => {
                 tokio::select! {
                     _ = tokio::time::sleep_until(due) => {}
                     _ = inner.wake.notified() => {}
                 }
-                continue;
             }
-            Err(None) => {
-                inner.wake.notified().await;
-                continue;
-            }
-        };
-        let result = fetch().await;
-        // Check and publish under one guard: a `set_fetch` can't slip in
-        // between and have its empty state overwritten by this old result.
-        let mut reg = inner.registry.lock().unwrap();
-        if reg.generation != generation {
-            continue; // the connection changed mid-request; discard
+            Step::Poll(fetch, generation) => publish(&inner, generation, fetch().await),
         }
-        // A press while this request was in flight is answered by it, if it
-        // succeeded: don't poll again right away. A press during a failed or
-        // discarded request keeps its `force`, so it retries at once instead
-        // of waiting out the backoff.
-        if result.is_ok() {
-            reg.force = false;
-        }
-        if result.is_ok() {
-            reg.last_ok = Some(Instant::now());
-        }
-        inner.tx.send_modify(|st| match result {
-            Ok(v) => {
-                *st = PollState {
-                    value: Some(Arc::new(v)),
-                    error: None,
-                    failures: 0,
-                }
-            }
-            Err(e) => {
-                st.failures += 1;
-                st.error = Some(e);
-            }
-        });
-        drop(reg);
     }
 }
 
@@ -344,6 +355,45 @@ mod tests {
         })
     }
 
+    /// A fetch that counts its calls, then waits for `gate` and answers
+    /// `result(call number)`.
+    fn gated(
+        n: Arc<AtomicU32>,
+        gate: Arc<Notify>,
+        result: fn(u32) -> Result<u32, DsmError>,
+    ) -> Fetch<u32> {
+        Arc::new(move || {
+            let (n, gate) = (n.clone(), gate.clone());
+            Box::pin(async move {
+                let k = n.fetch_add(1, SeqCst) + 1;
+                gate.notified().await;
+                result(k)
+            })
+        })
+    }
+
+    /// A poller on the fetch `make` builds around a fresh call counter,
+    /// subscribed as "a", with the first poll already under way.
+    async fn started(
+        interval: Duration,
+        make: impl FnOnce(Arc<AtomicU32>) -> Fetch<u32>,
+    ) -> (Poller<u32>, Arc<AtomicU32>, watch::Receiver<PollState<u32>>) {
+        let p = Poller::new(interval);
+        let n = Arc::new(AtomicU32::new(0));
+        p.set_fetch(Some(make(n.clone())));
+        let rx = p.subscribe("a");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        (p, n, rx)
+    }
+
+    /// A key press, then the in-flight request is let through.
+    async fn press_then_release(p: &Poller<u32>, gate: &Notify) {
+        p.refresh_now();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        gate.notify_one();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
     const S: fn(u64) -> Duration = Duration::from_secs;
 
     #[test]
@@ -361,11 +411,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn every_subscriber_shares_the_endpoint_default_interval() {
-        let p = Poller::new(S(10));
-        let n = Arc::new(AtomicU32::new(0));
-        p.set_fetch(Some(counting(n.clone())));
-        let _a = p.subscribe("a");
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        let (p, n, _a) = started(S(10), counting).await;
         assert_eq!(n.load(SeqCst), 1, "polls as soon as someone subscribes");
         let _b = p.subscribe("b");
         assert_eq!(p.effective_interval(), Some(S(10)));
@@ -379,28 +425,10 @@ mod tests {
     /// it doesn't poll again right after.
     #[tokio::test(start_paused = true)]
     async fn a_press_during_a_request_does_not_poll_twice() {
-        let p = Poller::new(S(60));
-        let n = Arc::new(AtomicU32::new(0));
         let gate = Arc::new(Notify::new());
-        let fetch: Fetch<u32> = {
-            let (n, gate) = (n.clone(), gate.clone());
-            Arc::new(move || {
-                let (n, gate) = (n.clone(), gate.clone());
-                Box::pin(async move {
-                    let k = n.fetch_add(1, SeqCst) + 1;
-                    gate.notified().await;
-                    Ok(k)
-                })
-            })
-        };
-        p.set_fetch(Some(fetch));
-        let _a = p.subscribe("a");
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        let (p, n, _a) = started(S(60), |n| gated(n, gate.clone(), Ok)).await;
         assert_eq!(n.load(SeqCst), 1, "the first request is in flight");
-        p.refresh_now();
-        tokio::time::sleep(Duration::from_millis(1)).await;
-        gate.notify_one();
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        press_then_release(&p, &gate).await;
         assert_eq!(
             n.load(SeqCst),
             1,
@@ -417,38 +445,19 @@ mod tests {
     /// after the error backoff.
     #[tokio::test(start_paused = true)]
     async fn a_press_during_a_failing_request_retries_at_once() {
-        let p = Poller::new(S(60));
-        let n = Arc::new(AtomicU32::new(0));
         let gate = Arc::new(Notify::new());
-        let fetch: Fetch<u32> = {
-            let (n, gate) = (n.clone(), gate.clone());
-            Arc::new(move || {
-                let (n, gate) = (n.clone(), gate.clone());
-                Box::pin(async move {
-                    n.fetch_add(1, SeqCst);
-                    gate.notified().await;
-                    Err(DsmError::Transport("down".into()))
-                })
-            })
-        };
-        p.set_fetch(Some(fetch));
-        let _a = p.subscribe("a");
-        tokio::time::sleep(Duration::from_millis(1)).await;
-        p.refresh_now();
-        tokio::time::sleep(Duration::from_millis(1)).await;
-        gate.notify_one();
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        let (p, n, _a) = started(S(60), |n| {
+            gated(n, gate.clone(), |_| Err(DsmError::Transport("down".into())))
+        })
+        .await;
+        press_then_release(&p, &gate).await;
         assert_eq!(n.load(SeqCst), 2, "the press retried after the failure");
         gate.notify_one();
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_new_subscriber_reuses_fresh_data() {
-        let p = Poller::new(S(60));
-        let n = Arc::new(AtomicU32::new(0));
-        p.set_fetch(Some(counting(n.clone())));
-        let _a = p.subscribe("a");
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        let (p, n, _a) = started(S(60), counting).await;
         assert_eq!(n.load(SeqCst), 1);
         tokio::time::sleep(S(30)).await;
         let _b = p.subscribe("b");
@@ -467,11 +476,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_restart_within_the_interval_waits_out_the_rest_of_it() {
-        let p = Poller::new(S(60));
-        let n = Arc::new(AtomicU32::new(0));
-        p.set_fetch(Some(counting(n.clone())));
-        let _a = p.subscribe("a");
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        let (p, n, _a) = started(S(60), counting).await;
         p.unsubscribe("a");
         tokio::time::sleep(S(10)).await;
         let _b = p.subscribe("b");
@@ -487,11 +492,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn stops_when_the_last_subscriber_leaves() {
-        let p = Poller::new(S(5));
-        let n = Arc::new(AtomicU32::new(0));
-        p.set_fetch(Some(counting(n.clone())));
-        let _a = p.subscribe("a");
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        let (p, n, _a) = started(S(5), counting).await;
         p.unsubscribe("a");
         tokio::time::sleep(S(60)).await;
         assert_eq!(n.load(SeqCst), 1);
@@ -530,10 +531,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn backs_off_after_transport_errors() {
-        let p = Poller::new(S(5));
-        let n = Arc::new(AtomicU32::new(0));
-        p.set_fetch(Some(failing(n.clone(), DsmError::Transport("down".into()))));
-        let _a = p.subscribe("a");
+        let (_p, n, _a) = started(S(5), |n| failing(n, DsmError::Transport("down".into()))).await;
         // Polls at t=0, then waits 10 s (1 failure), then 20 s (2 failures).
         tokio::time::sleep(Duration::from_millis(29_000)).await;
         assert_eq!(n.load(SeqCst), 2);
@@ -543,13 +541,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn pauses_on_errors_the_user_must_fix_until_woken() {
-        let p = Poller::new(S(5));
-        let n = Arc::new(AtomicU32::new(0));
-        p.set_fetch(Some(failing(
-            n.clone(),
-            DsmError::Auth(AuthError::BadCredentials),
-        )));
-        let _a = p.subscribe("a");
+        let (p, n, _a) = started(S(5), |n| {
+            failing(n, DsmError::Auth(AuthError::BadCredentials))
+        })
+        .await;
         tokio::time::sleep(S(3600)).await;
         assert_eq!(n.load(SeqCst), 1, "no retry of a wrong password");
         p.refresh_now();
@@ -559,11 +554,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn clearing_the_error_keeps_the_value() {
-        let p = Poller::new(S(5));
-        let n = Arc::new(AtomicU32::new(0));
-        p.set_fetch(Some(counting(n.clone())));
-        let _a = p.subscribe("a");
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        let (p, n, _a) = started(S(5), counting).await;
         let fail = failing(n.clone(), DsmError::Auth(AuthError::NeedOtp));
         p.inner.registry.lock().unwrap().fetch = Some(fail);
         p.refresh_now();
@@ -621,11 +612,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn keys_appearing_during_an_outage_do_not_skip_the_backoff() {
-        let p = Poller::new(S(5));
-        let n = Arc::new(AtomicU32::new(0));
-        p.set_fetch(Some(failing(n.clone(), DsmError::Transport("down".into()))));
-        let _a = p.subscribe("a");
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        let (p, n, _a) = started(S(5), |n| failing(n, DsmError::Transport("down".into()))).await;
         assert_eq!(n.load(SeqCst), 1);
         // Page flips during the 10 s backoff.
         for i in 0..5 {
@@ -642,12 +629,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_value_goes_stale_seven_intervals_after_the_last_success() {
-        let p = Poller::new(S(5));
-        let n = Arc::new(AtomicU32::new(0));
         let ok = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        p.set_fetch(Some(flaky(n.clone(), ok.clone())));
-        let _a = p.subscribe("a");
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        let (p, _n, _a) = started(S(5), |n| flaky(n, ok.clone())).await;
         ok.store(false, SeqCst);
         // Failures at 5, 15 and 35 s: the third one marks the value stale.
         tokio::time::sleep(Duration::from_millis(34_000)).await;

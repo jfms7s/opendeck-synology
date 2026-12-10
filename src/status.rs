@@ -32,6 +32,36 @@ pub enum ConnStatus {
     HttpsRequired,
 }
 
+/// The status line for a sign-in error.
+fn auth_message(a: AuthError) -> String {
+    match a {
+        AuthError::NeedOtp => "Needs 2FA code".into(),
+        AuthError::BadCredentials => "Wrong account or password".into(),
+        AuthError::BadOtp => "Wrong 2FA code - try again".into(),
+        AuthError::Blocked => {
+            "IP blocked by DSM - unblock it in Control Panel › Security › Protection".into()
+        }
+        other => format!("Sign-in failed: {other}"),
+    }
+}
+
+/// The panel tag for a sign-in error: the 2FA ones show the code field.
+fn auth_kind(a: AuthError) -> &'static str {
+    match a {
+        AuthError::NeedOtp | AuthError::BadOtp => "needOtp",
+        _ => "auth",
+    }
+}
+
+/// The status line for a pinned-certificate mismatch.
+fn certificate_message(changed: bool) -> &'static str {
+    if changed {
+        "Certificate changed"
+    } else {
+        "Certificate not trusted"
+    }
+}
+
 impl ConnStatus {
     /// The status an error implies, or `None` when the error is about one
     /// endpoint (permission, API error) rather than the connection.
@@ -59,15 +89,8 @@ impl ConnStatus {
             Self::NotConfigured => "Not configured".into(),
             Self::Connecting => "Connecting…".into(),
             Self::Connected { account } => format!("Connected as {account}"),
-            Self::Auth(AuthError::NeedOtp) => "Needs 2FA code".into(),
-            Self::Auth(AuthError::BadCredentials) => "Wrong account or password".into(),
-            Self::Auth(AuthError::BadOtp) => "Wrong 2FA code - try again".into(),
-            Self::Auth(AuthError::Blocked) => {
-                "IP blocked by DSM - unblock it in Control Panel › Security › Protection".into()
-            }
-            Self::Auth(other) => format!("Sign-in failed: {other}"),
-            Self::Certificate { changed: false, .. } => "Certificate not trusted".into(),
-            Self::Certificate { changed: true, .. } => "Certificate changed".into(),
+            Self::Auth(a) => auth_message(*a),
+            Self::Certificate { changed, .. } => certificate_message(*changed).into(),
             Self::Unreachable(msg) => format!("Unreachable: {msg}"),
             Self::Keyring(msg) => format!("Can't read the password from the system keyring: {msg}"),
             Self::KeyringRefused(msg) => format!(
@@ -91,8 +114,7 @@ impl ConnStatus {
             Self::NotConfigured => "notConfigured",
             Self::Connecting => "connecting",
             Self::Connected { .. } => "connected",
-            Self::Auth(AuthError::NeedOtp | AuthError::BadOtp) => "needOtp",
-            Self::Auth(_) => "auth",
+            Self::Auth(a) => auth_kind(*a),
             Self::Certificate { .. } => "certificate",
             Self::Unreachable(_) => "unreachable",
             Self::Keyring(_) => "keyring",
@@ -221,5 +243,115 @@ mod tests {
         assert_eq!(ConnStatus::Connecting.severity(), "neutral");
         // Waiting on the user, not failed.
         assert_eq!(ConnStatus::KeyringPending.severity(), "neutral");
+    }
+
+    /// Pins describe(), kind() and severity() for every variant.
+    #[test]
+    fn every_state_has_a_pinned_message_kind_and_severity() {
+        let cert = |changed| ConnStatus::Certificate {
+            fingerprint: "ab".into(),
+            changed,
+        };
+        let cases = [
+            (
+                ConnStatus::NotConfigured,
+                "Not configured",
+                "notConfigured",
+                "neutral",
+            ),
+            (
+                ConnStatus::Connecting,
+                "Connecting…",
+                "connecting",
+                "neutral",
+            ),
+            (
+                ConnStatus::Connected {
+                    account: "jf".into(),
+                },
+                "Connected as jf",
+                "connected",
+                "ok",
+            ),
+            (
+                ConnStatus::Auth(AuthError::NeedOtp),
+                "Needs 2FA code",
+                "needOtp",
+                "neutral",
+            ),
+            (
+                ConnStatus::Auth(AuthError::BadCredentials),
+                "Wrong account or password",
+                "auth",
+                "bad",
+            ),
+            (
+                ConnStatus::Auth(AuthError::BadOtp),
+                "Wrong 2FA code - try again",
+                "needOtp",
+                "bad",
+            ),
+            (
+                ConnStatus::Auth(AuthError::Blocked),
+                "IP blocked by DSM - unblock it in Control Panel › Security › Protection",
+                "auth",
+                "bad",
+            ),
+            (
+                ConnStatus::Auth(AuthError::PasswordExpired),
+                "Sign-in failed: password expired",
+                "auth",
+                "bad",
+            ),
+            (
+                ConnStatus::Auth(AuthError::OtpEnforced),
+                "Sign-in failed: 2FA is enforced but not set up for this account",
+                "auth",
+                "bad",
+            ),
+            (
+                ConnStatus::Auth(AuthError::Disabled),
+                "Sign-in failed: account disabled or not allowed to sign in",
+                "auth",
+                "bad",
+            ),
+            (cert(false), "Certificate not trusted", "certificate", "bad"),
+            (cert(true), "Certificate changed", "certificate", "bad"),
+            (
+                ConnStatus::Unreachable("timed out".into()),
+                "Unreachable: timed out",
+                "unreachable",
+                "bad",
+            ),
+            (
+                ConnStatus::Keyring("locked".into()),
+                "Can't read the password from the system keyring: locked",
+                "keyring",
+                "bad",
+            ),
+            (
+                ConnStatus::KeyringRefused("denied".into()),
+                "The system keyring refused access to the password (denied) - press a key or save to ask again",
+                "keyringRefused",
+                "bad",
+            ),
+            (
+                ConnStatus::KeyringPending,
+                "Waiting for the system keyring - allow access in the system prompt",
+                "keyringPending",
+                "neutral",
+            ),
+            (
+                ConnStatus::HttpsRequired,
+                "HTTPS required: unencrypted HTTP is no longer supported. Enable HTTPS in DSM (Control Panel › Login Portal), set the port to 5001 and save",
+                "httpsRequired",
+                "bad",
+            ),
+        ];
+        for (status, message, kind, severity) in cases {
+            assert_eq!(status.describe(), message, "{status:?}");
+            assert_eq!(status.kind(), kind, "{status:?}");
+            assert_eq!(status.severity(), severity, "{status:?}");
+        }
     }
 }

@@ -300,13 +300,18 @@ mod tests {
         assert_eq!(body, "api=SYNO.API.Auth&passwd=p%26ss%3Dw%2Brd%25%C3%BC");
     }
 
-    #[tokio::test]
-    async fn unreachable_host_is_a_transport_error() {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
+    /// A local port nothing listens on: bound, then released.
+    fn closed_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
             .unwrap()
-            .port();
+            .port()
+    }
+
+    #[tokio::test]
+    async fn unreachable_host_is_a_transport_error() {
+        let port = closed_port();
         let t = HttpTransport::new(&target(port, false, None)).unwrap();
         let err = t.call("query.cgi", &[]).await.unwrap_err();
         assert!(matches!(err, DsmError::Transport(_)), "{err:?}");
@@ -314,11 +319,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_refused_connection_says_why_without_the_url() {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = closed_port();
         let t = HttpTransport::new(&target(port, false, None)).unwrap();
         let DsmError::Transport(msg) = t
             .call("query.cgi", &[("passwd", "p&ss")])
