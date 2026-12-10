@@ -503,31 +503,7 @@ impl Services {
     /// Makes a session for the current settings and gives every poller a
     /// new fetch (`None` when it can't connect).
     async fn connect(self: &Arc<Self>, epoch: u64) {
-        let g = self
-            .keyring_step(async {
-                let _s = self.secrets.lock().await;
-                // An `https: false` connection is refused below: its
-                // settings-file secrets stay where they are, untouched.
-                let current = self.global();
-                let moved = if current.connection.https {
-                    self.vault.migrate(&current).await
-                } else {
-                    Vec::new()
-                };
-                let _w = self.writing.lock().await;
-                let mut g = self.global();
-                self.connected_gen
-                    .store(self.settings_gen.load(SeqCst), SeqCst);
-                let before = g.clone();
-                for w in moved {
-                    self.vault.apply(&mut g, w);
-                }
-                if g != before {
-                    self.persist(g.clone()).await;
-                }
-                g
-            })
-            .await;
+        let g = self.settle_secrets().await;
         if !g.connection.is_complete() {
             self.set_password(None);
             return self.go_idle(ConnStatus::NotConfigured);
@@ -539,34 +515,8 @@ impl Services {
             self.set_password(None);
             return self.go_idle(ConnStatus::HttpsRequired);
         }
-        let password = match self
-            .keyring_step(self.vault.read(&g, Secret::Password))
-            .await
-        {
-            Ok(Some((p, stored))) if !p.is_empty() => {
-                let mut conn = self.conn.lock().unwrap();
-                conn.password = Some(stored);
-                drop(conn);
-                p
-            }
-            Ok(_) => {
-                self.set_password(None);
-                return self.go_idle(ConnStatus::NotConfigured);
-            }
-            Err(StoreError::Refused(e)) => {
-                // Asking again by itself would show the prompt again and
-                // train the user to allow it: wait for a key press or a save.
-                log::warn!("the system keyring refused to hand over the password: {e}");
-                self.set_password(None);
-                return self.go_idle(ConnStatus::KeyringRefused(e));
-            }
-            Err(StoreError::Unavailable(e)) => {
-                // Not "no password": the keyring may well hold it.
-                log::warn!("can't read the password from the system keyring: {e}");
-                self.set_password(None);
-                self.go_idle(ConnStatus::Keyring(e));
-                return self.retry_keyring_later(epoch);
-            }
+        let Some(password) = self.read_password(&g, epoch).await else {
+            return;
         };
         let target = target_for(&g.connection);
         let transport = match (self.transports)(&target) {
@@ -577,14 +527,7 @@ impl Services {
                 return self.go_idle(status);
             }
         };
-        let did = self
-            .keyring_step(self.vault.read(&g, Secret::Did))
-            .await
-            .unwrap_or_else(|e| {
-                log::warn!("can't read the 2FA device token from the system keyring: {e}");
-                None
-            })
-            .map(|(d, _)| d);
+        let did = self.read_device_token(&g).await;
         let creds = Credentials {
             account: g.connection.account.trim().to_string(),
             password,
@@ -597,6 +540,83 @@ impl Services {
         self.set_status(ConnStatus::Connecting);
         self.pollers
             .retarget(|e| Some(self.fetch_for(e, &session, epoch)));
+    }
+
+    /// Brings the stored secrets up to date for the current settings (see
+    /// `Vault::migrate`) and returns the settings as they are afterwards.
+    async fn settle_secrets(self: &Arc<Self>) -> GlobalSettings {
+        self.keyring_step(async {
+            let _s = self.secrets.lock().await;
+            // An `https: false` connection is refused by `connect`: its
+            // settings-file secrets stay where they are, untouched.
+            let current = self.global();
+            let moved = if current.connection.https {
+                self.vault.migrate(&current).await
+            } else {
+                Vec::new()
+            };
+            let _w = self.writing.lock().await;
+            let mut g = self.global();
+            self.connected_gen
+                .store(self.settings_gen.load(SeqCst), SeqCst);
+            let before = g.clone();
+            for w in moved {
+                self.vault.apply(&mut g, w);
+            }
+            if g != before {
+                self.persist(g.clone()).await;
+            }
+            g
+        })
+        .await
+    }
+
+    /// The password for `g`'s connection, noting where it was found. `None`
+    /// when `connect` must stop: the status is already set (and, for a
+    /// keyring that isn't up yet, a retry scheduled).
+    async fn read_password(self: &Arc<Self>, g: &GlobalSettings, epoch: u64) -> Option<String> {
+        match self
+            .keyring_step(self.vault.read(g, Secret::Password))
+            .await
+        {
+            Ok(Some((p, stored))) if !p.is_empty() => {
+                self.set_password(Some(stored));
+                Some(p)
+            }
+            Ok(_) => {
+                self.set_password(None);
+                self.go_idle(ConnStatus::NotConfigured);
+                None
+            }
+            Err(StoreError::Refused(e)) => {
+                // Asking again by itself would show the prompt again and
+                // train the user to allow it: wait for a key press or a save.
+                log::warn!("the system keyring refused to hand over the password: {e}");
+                self.set_password(None);
+                self.go_idle(ConnStatus::KeyringRefused(e));
+                None
+            }
+            Err(StoreError::Unavailable(e)) => {
+                // Not "no password": the keyring may well hold it.
+                log::warn!("can't read the password from the system keyring: {e}");
+                self.set_password(None);
+                self.go_idle(ConnStatus::Keyring(e));
+                self.retry_keyring_later(epoch);
+                None
+            }
+        }
+    }
+
+    /// The 2FA device token for `g`'s connection; an unreadable keyring
+    /// counts as none (a code is asked for).
+    async fn read_device_token(&self, g: &GlobalSettings) -> Option<String> {
+        self.keyring_step(self.vault.read(g, Secret::Did))
+            .await
+            .unwrap_or_else(|e| {
+                log::warn!("can't read the 2FA device token from the system keyring: {e}");
+                None
+            })
+            .map(|(d, _)| d)
     }
 
     /// Awaits a step that calls the keyring. If it takes long - a prompt
@@ -978,6 +998,22 @@ mod tests {
         wait_for(&s, connected).await;
         // The status is published before the poller's value: wait for it.
         wait_for_value(&mut rx).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_empty_keyring_password_counts_as_no_password() {
+        let secrets = Arc::new(MemoryStore::default());
+        secrets.set(&password_key(&scope()), Some("")).unwrap();
+        let nas = healthy_nas();
+        let (s, _) = services_with(nas.clone(), secrets);
+        s.load_global(GlobalSettings {
+            connection: conn(),
+            ..GlobalSettings::default()
+        })
+        .await;
+        assert_eq!(s.current_status(), ConnStatus::NotConfigured);
+        assert!(!s.has_password());
+        assert!(nas.requests().is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
