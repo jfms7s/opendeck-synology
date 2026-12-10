@@ -812,6 +812,14 @@ mod tests {
     fn storage(name: &str) -> Payload {
         Payload::Storage(parse_storage(&fixture(name)).unwrap())
     }
+    /// `storage.json` with its first volume degraded.
+    fn degraded_volume() -> Payload {
+        let Payload::Storage(mut s) = storage("storage.json") else {
+            unreachable!()
+        };
+        s.volumes[0].status = "degraded".into();
+        Payload::Storage(s)
+    }
     fn system(v: Value) -> Payload {
         Payload::SystemInfo(parse_system_info(&v).unwrap())
     }
@@ -971,30 +979,31 @@ mod tests {
     fn an_unreadable_memory_block_shows_missing_on_ram_only() {
         let mut v = fixture("utilization.json");
         v.as_object_mut().unwrap().remove("memory");
-        let p = || Payload::Utilization(parse_utilization(&v).unwrap());
-        let r = read_as(Metric::Ram, p(), &view());
-        assert_eq!(
-            (r.value.as_str(), r.subject.as_str(), r.level, r.pager),
-            ("Missing", "Used", Level::Crit, Some((0, 3)))
-        );
-        assert_eq!(read_as(Metric::Cpu, p(), &view()).value, "37%");
-        assert_eq!(
-            read_as(Metric::Network, p(), &view()).value,
-            read_as(Metric::Network, util(), &view()).value
-        );
+        assert_missing_only_on(&v, Metric::Ram, ("Used", (0, 3)), Metric::Cpu);
     }
 
     #[test]
     fn an_unreadable_cpu_field_shows_missing_on_cpu_only() {
         let mut v = fixture("utilization.json");
         v["cpu"].as_object_mut().unwrap().remove("system_load");
-        let p = || Payload::Utilization(parse_utilization(&v).unwrap());
-        let r = read_as(Metric::Cpu, p(), &view());
+        assert_missing_only_on(&v, Metric::Cpu, ("Usage", (0, 4)), Metric::Ram);
+    }
+
+    /// Utilization `v` reads "Missing" (with `subject` and `pager`) on
+    /// `broken`, while `intact` and the network still read normally.
+    fn assert_missing_only_on(
+        v: &Value,
+        broken: Metric,
+        (subject, pager): (&str, (usize, usize)),
+        intact: Metric,
+    ) {
+        let p = || Payload::Utilization(parse_utilization(v).unwrap());
+        let r = read_as(broken, p(), &view());
         assert_eq!(
             (r.value.as_str(), r.subject.as_str(), r.level, r.pager),
-            ("Missing", "Usage", Level::Crit, Some((0, 4)))
+            ("Missing", subject, Level::Crit, Some(pager))
         );
-        assert_eq!(read_as(Metric::Ram, p(), &view()).value, "37%");
+        assert_eq!(read_as(intact, p(), &view()).value, "37%");
         assert_eq!(
             read_as(Metric::Network, p(), &view()).value,
             read_as(Metric::Network, util(), &view()).value
@@ -1176,12 +1185,8 @@ mod tests {
         assert_eq!(level(&gb(Some(3000.0), Some(1000.0))), Level::Warn);
         assert_eq!(level(&gb(Some(100.0), Some(50.0))), Level::Normal);
         // The state still counts.
-        let Payload::Storage(mut s) = storage("storage.json") else {
-            unreachable!()
-        };
-        s.volumes[0].status = "degraded".into();
         assert_eq!(
-            read_as(Metric::Volume, Payload::Storage(s), &gb(Some(100.0), None)).level,
+            read_as(Metric::Volume, degraded_volume(), &gb(Some(100.0), None)).level,
             Level::Crit
         );
     }
@@ -1350,12 +1355,8 @@ mod tests {
             read_as(Metric::Volume, storage("storage.json"), &v).value,
             "5.0/7.0 TB"
         );
-        let Payload::Storage(mut s) = storage("storage.json") else {
-            unreachable!()
-        };
-        s.volumes[0].status = "degraded".into();
         assert_eq!(
-            read_as(Metric::Volume, Payload::Storage(s), &view()).level,
+            read_as(Metric::Volume, degraded_volume(), &view()).level,
             Level::Crit
         );
     }
@@ -1570,61 +1571,45 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_unreadable_keyring_shows_on_every_key() {
-        let status = ConnStatus::Keyring("locked".into());
+    /// A CPU key with fresh data, read while the connection is in `status`.
+    fn cpu_while(status: ConnStatus) -> Reading {
         let ctx = Context {
             status: &status,
             unit: TempUnit::Celsius,
         };
-        let r = read(Metric::Cpu, &state(util()), &view(), &ctx);
+        read(Metric::Cpu, &state(util()), &view(), &ctx)
+    }
+
+    #[test]
+    fn an_unreadable_keyring_shows_on_every_key() {
+        let r = cpu_while(ConnStatus::Keyring("locked".into()));
         assert_eq!((r.value.as_str(), r.level), ("Keyring", Level::Error));
     }
 
     #[test]
     fn a_refused_keyring_tells_every_key_to_press_to_retry() {
-        let status = ConnStatus::KeyringRefused("denied".into());
-        let ctx = Context {
-            status: &status,
-            unit: TempUnit::Celsius,
-        };
-        let r = read(Metric::Cpu, &state(util()), &view(), &ctx);
+        let r = cpu_while(ConnStatus::KeyringRefused("denied".into()));
         assert_eq!((r.value.as_str(), r.level), ("Keyring", Level::Error));
         assert_eq!(r.subject, "Press to retry");
     }
 
     #[test]
     fn a_saved_http_connection_shows_https_required_on_every_key() {
-        let status = ConnStatus::HttpsRequired;
-        let ctx = Context {
-            status: &status,
-            unit: TempUnit::Celsius,
-        };
-        let r = read(Metric::Cpu, &state(util()), &view(), &ctx);
+        let r = cpu_while(ConnStatus::HttpsRequired);
         assert_eq!((r.value.as_str(), r.level), ("HTTPS", Level::Error));
         assert_eq!(r.subject, "Open settings");
     }
 
     #[test]
     fn a_pending_keyring_prompt_shows_on_every_key() {
-        let status = ConnStatus::KeyringPending;
-        let ctx = Context {
-            status: &status,
-            unit: TempUnit::Celsius,
-        };
-        let r = read(Metric::Cpu, &state(util()), &view(), &ctx);
+        let r = cpu_while(ConnStatus::KeyringPending);
         assert_eq!((r.value.as_str(), r.level), ("Keyring", Level::Warn));
         assert_eq!(r.subject, "Allow access");
     }
 
     #[test]
     fn connection_problems_override_values() {
-        let status = ConnStatus::Auth(AuthError::NeedOtp);
-        let ctx = Context {
-            status: &status,
-            unit: TempUnit::Celsius,
-        };
-        let r = read(Metric::Cpu, &state(util()), &view(), &ctx);
+        let r = cpu_while(ConnStatus::Auth(AuthError::NeedOtp));
         assert_eq!((r.value.as_str(), r.level), ("2FA", Level::Warn));
         let status = ConnStatus::NotConfigured;
         let ctx = Context {
