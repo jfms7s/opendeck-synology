@@ -968,22 +968,35 @@ mod tests {
         did_key(&nas().secret_scope())
     }
 
-    #[tokio::test]
-    async fn a_finished_write_for_a_left_connection_clears_its_memory_copy() {
+    /// A refusing keyring, and `nas()`'s settings after `password` was
+    /// written: the keyring refused it, so it is held in memory only.
+    async fn password_in_memory(password: &str) -> (Arc<MemoryStore>, Vault, GlobalSettings) {
         let store = Arc::new(MemoryStore::refusing(&[]));
         let vault = Vault::new(store.clone());
         let mut g = settings_with(nas());
         vault
-            .write(&mut g, Secret::Password, Some("old".into()))
+            .write(&mut g, Secret::Password, Some(password.into()))
             .await;
-        // The keyring takes the next write, but the user has moved on.
-        store.set_refusing(false);
+        (store, vault, g)
+    }
+
+    /// Writes "new" for `nas()` and applies it after the settings moved on
+    /// to another connection: nothing is filed under that one.
+    async fn store_new_password_after_leaving(vault: &Vault) {
         let written = vault
             .store(nas().secret_scope(), Secret::Password, Some("new".into()))
             .await;
         let mut elsewhere = settings_with(other_nas());
         vault.apply(&mut elsewhere, written);
         assert_eq!(elsewhere.fallback_secrets, None, "nothing filed under it");
+    }
+
+    #[tokio::test]
+    async fn a_finished_write_for_a_left_connection_clears_its_memory_copy() {
+        let (store, vault, g) = password_in_memory("old").await;
+        // The keyring takes the next write, but the user has moved on.
+        store.set_refusing(false);
+        store_new_password_after_leaving(&vault).await;
         assert_eq!(
             vault.read(&g, Secret::Password).await,
             Ok(Some(("new".into(), Stored::Keyring))),
@@ -993,17 +1006,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_write_for_a_left_connection_keeps_its_memory_copy() {
-        let vault = Vault::new(Arc::new(MemoryStore::refusing(&[])));
-        let mut g = settings_with(nas());
-        vault
-            .write(&mut g, Secret::Password, Some("old".into()))
-            .await;
-        let written = vault
-            .store(nas().secret_scope(), Secret::Password, Some("new".into()))
-            .await;
-        let mut elsewhere = settings_with(other_nas());
-        vault.apply(&mut elsewhere, written);
-        assert_eq!(elsewhere.fallback_secrets, None);
+        let (_store, vault, g) = password_in_memory("old").await;
+        store_new_password_after_leaving(&vault).await;
         assert_eq!(
             vault.read(&g, Secret::Password).await,
             Ok(Some(("old".into(), Stored::Memory)))
@@ -1142,12 +1146,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_memory_password_skips_its_legacy_entry_and_leaves_the_lookup_unsettled() {
-        let store = Arc::new(MemoryStore::refusing(&[]));
-        let vault = Vault::new(store.clone());
-        let mut g = settings_with(nas());
-        vault
-            .write(&mut g, Secret::Password, Some("mem".into()))
-            .await;
+        let (store, vault, g) = password_in_memory("mem").await;
         store.set_refusing(false);
         store.set(LEGACY_PASSWORD, Some("old")).unwrap();
         vault.migrate(&g).await;
