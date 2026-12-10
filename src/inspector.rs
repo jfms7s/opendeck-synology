@@ -430,7 +430,7 @@ mod tests {
     use crate::dsm::fake::FakeDsm;
     use crate::metric::Endpoint;
     use crate::secrets::MemoryStore;
-    use crate::services::testing::{eventually, healthy_nas, services_with};
+    use crate::services::testing::{RecordingSink, eventually, healthy_nas, services_with};
     use crate::settings::GlobalSettings;
     use serde_json::json;
 
@@ -520,6 +520,17 @@ mod tests {
         save_on(json!(5001), password)
     }
 
+    /// Services over a fake NAS and keyring, with default global settings
+    /// loaded.
+    async fn loaded(
+        fake: Arc<FakeDsm>,
+        secrets: Arc<MemoryStore>,
+    ) -> (Arc<Services>, Arc<RecordingSink>) {
+        let (s, sink) = services_with(fake, secrets);
+        s.load_global(GlobalSettings::default()).await;
+        (s, sink)
+    }
+
     /// Two quick requests: the first takes longer, yet the second must not
     /// overtake it.
     #[tokio::test(flavor = "multi_thread")]
@@ -571,8 +582,7 @@ mod tests {
         let secrets = Arc::new(MemoryStore::slow_writes(std::time::Duration::from_millis(
             200,
         )));
-        let (s, sink) = services_with(healthy_nas(), secrets);
-        s.load_global(GlobalSettings::default()).await;
+        let (s, sink) = loaded(healthy_nas(), secrets).await;
         let (tx, mut answers) = mpsc::unbounded_channel();
         let panel = PanelInbox::answering_with(s.clone(), move |_, _, id, notice| {
             let tx = tx.clone();
@@ -634,8 +644,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn the_password_is_never_echoed_or_saved_in_settings() {
-        let (s, sink) = services_with(healthy_nas(), Arc::new(MemoryStore::default()));
-        s.load_global(GlobalSettings::default()).await;
+        let (s, sink) = loaded(healthy_nas(), Arc::new(MemoryStore::default())).await;
         assert_eq!(apply(&s, save(Some("pw-secret"))).await, None);
         let msg = state_message(&s, Metric::Cpu, None);
         assert_eq!(msg["hasPassword"], true);
@@ -650,8 +659,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn the_panel_is_told_when_the_password_is_in_the_settings_file() {
-        let (s, _) = services_with(healthy_nas(), Arc::new(MemoryStore::broken()));
-        s.load_global(GlobalSettings::default()).await;
+        let (s, _) = loaded(healthy_nas(), Arc::new(MemoryStore::broken())).await;
         apply(&s, save(Some("pw"))).await;
         let msg = state_message(&s, Metric::Cpu, None);
         assert_eq!(msg["passwordStorage"], "settingsFile");
@@ -659,8 +667,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn the_panel_is_told_when_a_refused_keyring_left_the_password_in_memory() {
-        let (s, sink) = services_with(healthy_nas(), Arc::new(MemoryStore::refusing(&[])));
-        s.load_global(GlobalSettings::default()).await;
+        let (s, sink) = loaded(healthy_nas(), Arc::new(MemoryStore::refusing(&[]))).await;
         apply(&s, save(Some("pw-secret"))).await;
         let msg = state_message(&s, Metric::Cpu, None);
         assert_eq!(msg["hasPassword"], true);
@@ -691,8 +698,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn an_invalid_port_is_answered_and_nothing_is_saved() {
-        let (s, sink) = services_with(healthy_nas(), Arc::new(MemoryStore::default()));
-        s.load_global(GlobalSettings::default()).await;
+        let (s, sink) = loaded(healthy_nas(), Arc::new(MemoryStore::default())).await;
         let notice = apply(&s, save_on(json!(70000), Some("pw"))).await;
         assert!(notice.unwrap().contains("port"));
         assert!(sink.0.lock().unwrap().is_empty(), "nothing saved");
@@ -705,8 +711,7 @@ mod tests {
             Some("login") => Err(403),
             _ => Ok(json!({})),
         });
-        let (s, _) = services_with(nas.clone(), Arc::new(MemoryStore::default()));
-        s.load_global(GlobalSettings::default()).await;
+        let (s, _) = loaded(nas.clone(), Arc::new(MemoryStore::default())).await;
         apply(&s, save(Some("pw"))).await;
         let _rx = s.poller(Endpoint::Utilization).subscribe("k");
         eventually("asks for a code", || s.current_status().kind() == "needOtp").await;
@@ -718,8 +723,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn an_empty_password_keeps_the_stored_one() {
-        let (s, _) = services_with(healthy_nas(), Arc::new(MemoryStore::default()));
-        s.load_global(GlobalSettings::default()).await;
+        let (s, _) = loaded(healthy_nas(), Arc::new(MemoryStore::default())).await;
         apply(&s, save(Some("pw"))).await;
         apply(&s, save(Some(""))).await;
         assert!(s.has_password());
@@ -727,8 +731,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn state_lists_targets_fields_and_defaults() {
-        let (s, _) = services_with(healthy_nas(), Arc::new(MemoryStore::default()));
-        s.load_global(GlobalSettings::default()).await;
+        let (s, _) = loaded(healthy_nas(), Arc::new(MemoryStore::default())).await;
         apply(&s, save(Some("pw"))).await;
         let _rx = s.poller(Endpoint::Storage).subscribe("k");
         eventually("storage polled", || {
@@ -809,8 +812,7 @@ mod tests {
     /// change, without polling anything itself, and stops once aborted.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_open_panel_is_pushed_changes_until_it_closes() {
-        let (s, _) = services_with(healthy_nas(), Arc::new(MemoryStore::default()));
-        s.load_global(GlobalSettings::default()).await;
+        let (s, _) = loaded(healthy_nas(), Arc::new(MemoryStore::default())).await;
         let opened = state_message(&s, Metric::Cpu, None);
         assert_eq!(opened["status"]["kind"], "notConfigured");
         let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
@@ -888,8 +890,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn the_status_line_names_the_dsm_version_with_only_a_cpu_key() {
-        let (s, _) = services_with(healthy_nas(), Arc::new(MemoryStore::default()));
-        s.load_global(GlobalSettings::default()).await;
+        let (s, _) = loaded(healthy_nas(), Arc::new(MemoryStore::default())).await;
         apply(&s, save(Some("pw"))).await;
         let _rx = s.poller(Endpoint::Utilization).subscribe("k");
         eventually("firmware in the status", || {
