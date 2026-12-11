@@ -12,8 +12,9 @@ use crate::secrets::{Stored, in_flatpak};
 use crate::services::Services;
 use crate::settings::{Connection, TempUnit};
 use crate::status::ConnStatus;
+use crate::surface::Surface;
 use futures::FutureExt;
-use openaction::{Instance, OpenActionResult};
+use openaction::OpenActionResult;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::future::Future;
@@ -190,7 +191,7 @@ fn state<'a>(services: &Services, metric: Metric, notice: Option<&'a str>) -> St
 pub async fn send_state(
     services: &Services,
     metric: Metric,
-    instance: &Instance,
+    instance: &impl Surface,
     notice: Option<&str>,
 ) -> OpenActionResult<()> {
     instance
@@ -283,7 +284,7 @@ pub async fn handle(
     services: &Arc<Services>,
     panel: &PanelInbox,
     metric: Metric,
-    instance: &Instance,
+    instance: &impl Surface,
     payload: &Value,
 ) -> OpenActionResult<()> {
     let req = match serde_json::from_value::<Request>(payload.clone()) {
@@ -295,7 +296,7 @@ pub async fn handle(
             return send_state(services, metric, instance, Some(notice)).await;
         }
     };
-    panel.send(metric, instance.instance_id.clone(), req);
+    panel.send(metric, instance.instance_id().to_string(), req);
     Ok(())
 }
 
@@ -339,7 +340,7 @@ impl PanelInbox {
     pub fn new(services: Arc<Services>) -> Self {
         Self::answering_with(services, |services, metric, id, notice| async move {
             if let Some(instance) = openaction::get_instance(id).await
-                && let Err(e) = send_state(&services, metric, &instance, notice.as_deref()).await
+                && let Err(e) = send_state(&services, metric, &*instance, notice.as_deref()).await
             {
                 log::warn!("updating the settings panel failed: {e}");
             }
@@ -432,6 +433,7 @@ mod tests {
     use crate::secrets::MemoryStore;
     use crate::services::testing::{RecordingSink, eventually, healthy_nas, services_with};
     use crate::settings::GlobalSettings;
+    use crate::surface::testing::{RecordingSurface, Sent};
     use serde_json::json;
 
     fn req(v: Value) -> Request {
@@ -619,6 +621,118 @@ mod tests {
         assert_eq!(s.global().temp_unit, TempUnit::Celsius);
         assert_eq!(sink.last().temp_unit, TempUnit::Celsius);
         assert!(s.has_password());
+    }
+
+    /// A panel whose answers go to a channel: (instance id, notice).
+    fn answered_panel(
+        s: &Arc<Services>,
+    ) -> (
+        PanelInbox,
+        mpsc::UnboundedReceiver<(String, Option<String>)>,
+    ) {
+        let (tx, answers) = mpsc::unbounded_channel();
+        let panel = PanelInbox::answering_with(s.clone(), move |_, _, id, notice| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send((id, notice));
+            }
+        });
+        (panel, answers)
+    }
+
+    /// Queues a marker request and checks it is the first one answered.
+    async fn nothing_queued_before(
+        panel: &PanelInbox,
+        answers: &mut mpsc::UnboundedReceiver<(String, Option<String>)>,
+    ) {
+        panel.send(Metric::Cpu, "marker".into(), Request::GetState);
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), answers.recv())
+            .await
+            .expect("the marker was answered");
+        assert_eq!(first, Some(("marker".to_string(), None)), "nothing queued");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn get_state_is_answered_at_once_without_queueing() {
+        let (s, _) = loaded(healthy_nas(), Arc::new(MemoryStore::default())).await;
+        let (panel, mut answers) = answered_panel(&s);
+        let p = RecordingSurface::new("k1");
+        handle(&s, &panel, Metric::Cpu, &p, &json!({ "event": "getState" }))
+            .await
+            .unwrap();
+        assert_eq!(
+            p.sent(),
+            [Sent::Panel(state_message(&s, Metric::Cpu, None))]
+        );
+        nothing_queued_before(&panel, &mut answers).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unrecognised_panel_message_is_answered_with_a_notice() {
+        let (s, _) = loaded(healthy_nas(), Arc::new(MemoryStore::default())).await;
+        let (panel, mut answers) = answered_panel(&s);
+        let p = RecordingSurface::new("k1");
+        handle(
+            &s,
+            &panel,
+            Metric::Cpu,
+            &p,
+            &json!({ "event": "selfDestruct" }),
+        )
+        .await
+        .unwrap();
+        let notice = "The plugin didn't understand that request - is the plugin up to date?";
+        assert_eq!(
+            p.sent(),
+            [Sent::Panel(state_message(&s, Metric::Cpu, Some(notice)))]
+        );
+        nothing_queued_before(&panel, &mut answers).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_from_the_panel_is_queued_and_answered_for_its_instance() {
+        let (s, _) = loaded(healthy_nas(), Arc::new(MemoryStore::default())).await;
+        let (panel, mut answers) = answered_panel(&s);
+        let p = RecordingSurface::new("k1");
+        let to_f = json!({ "event": "setTempUnit", "unit": "fahrenheit" });
+        handle(&s, &panel, Metric::SysTemp, &p, &to_f)
+            .await
+            .unwrap();
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(5), answers.recv())
+            .await
+            .expect("the request was answered");
+        assert_eq!(answer, Some(("k1".to_string(), None)));
+        assert_eq!(s.global().temp_unit, TempUnit::Fahrenheit);
+        assert!(p.sent().is_empty(), "the queue answers, not `handle`");
+    }
+
+    /// The plugin's own inbox applies requests in order even when the
+    /// instance that sent them is gone and can't be answered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_plugin_inbox_applies_requests_for_an_instance_that_is_gone() {
+        let (s, sink) = loaded(healthy_nas(), Arc::new(MemoryStore::default())).await;
+        let saved = || sink.0.lock().unwrap().len();
+        let before = saved();
+        let panel = PanelInbox::new(s.clone());
+        let units = [
+            TempUnit::Fahrenheit,
+            TempUnit::Celsius,
+            TempUnit::Fahrenheit,
+        ];
+        for unit in units {
+            panel.send(
+                Metric::SysTemp,
+                "gone".into(),
+                Request::SetTempUnit { unit },
+            );
+        }
+        eventually("all three applied", || saved() == before + 3).await;
+        let applied: Vec<_> = sink.0.lock().unwrap()[before..]
+            .iter()
+            .map(|g| g.temp_unit)
+            .collect();
+        assert_eq!(applied, units);
+        assert_eq!(s.global().temp_unit, TempUnit::Fahrenheit);
     }
 
     /// After an upgrade from an unencrypted (`https: false`) setup the panel shows

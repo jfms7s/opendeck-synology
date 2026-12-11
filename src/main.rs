@@ -12,6 +12,7 @@ mod secrets;
 mod services;
 mod settings;
 mod status;
+mod surface;
 
 use async_trait::async_trait;
 use dsm::transport::{HttpTransport, Target, Transport};
