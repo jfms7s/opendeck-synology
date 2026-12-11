@@ -224,7 +224,13 @@ impl<K: MetricKind> Action for MetricAction<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dsm::fake::FakeDsm;
+    use crate::metric::Endpoint;
+    use crate::secrets::{MemoryStore, Stored, password_key};
+    use crate::services::testing::{conn, eventually, healthy_nas, services_with, wait_for_value};
+    use crate::settings::GlobalSettings;
     use serde_json::Value;
+    use std::time::Duration as StdDuration;
 
     fn manifest() -> Value {
         serde_json::from_str(include_str!("../assets/manifest.json")).unwrap()
@@ -335,6 +341,82 @@ mod tests {
         for leak in ["secret-admin", "@", "sid", "_sid", "?", "abab"] {
             assert!(!url.contains(leak), "{url} contains {leak}");
         }
+    }
+
+    fn cpu_action(s: &Arc<Services>) -> MetricAction<Cpu> {
+        MetricAction::new(
+            s.clone(),
+            Arc::new(Instances::default()),
+            PanelInbox::new(s.clone()),
+        )
+    }
+
+    fn pressing(press: PressAction) -> ActionSettings {
+        ActionSettings {
+            press,
+            ..ActionSettings::default()
+        }
+    }
+
+    /// Connected services polling CPU for one key, after its first poll.
+    async fn polling_cpu(nas: Arc<FakeDsm>) -> Arc<Services> {
+        let (s, _) = services_with(nas, Arc::new(MemoryStore::default()));
+        s.load_global(GlobalSettings::default()).await;
+        s.save_connection(conn(), Some("pw".into())).await;
+        let mut rx = s.poller(Endpoint::Utilization).subscribe("k1");
+        wait_for_value(&mut rx).await;
+        s
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refresh_press_polls_now() {
+        let nas = healthy_nas();
+        let s = polling_cpu(nas.clone()).await;
+        let polls = nas.count("get");
+        cpu_action(&s).press(&pressing(PressAction::Refresh)).await;
+        // Well before the 5 s poll interval.
+        tokio::time::timeout(StdDuration::from_secs(2), async {
+            while nas.count("get") == polls {
+                tokio::time::sleep(StdDuration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the press polled CPU at once");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_open_dsm_press_opens_dsm_instead_of_polling() {
+        let nas = healthy_nas();
+        let s = polling_cpu(nas.clone()).await;
+        let polls = nas.count("get");
+        cpu_action(&s).press(&pressing(PressAction::Dsm)).await;
+        tokio::time::sleep(StdDuration::from_millis(300)).await;
+        assert_eq!(nas.count("get"), polls, "no poll on an open-DSM press");
+    }
+
+    /// While the keyring refuses the password, any press - even one set to
+    /// open DSM - asks the keyring again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_open_dsm_press_asks_a_refusing_keyring_again() {
+        let secrets = Arc::new(MemoryStore::refusing(&[(
+            &password_key(&conn().secret_scope()),
+            "dummy-pw",
+        )]));
+        let (s, _) = services_with(healthy_nas(), secrets.clone());
+        s.load_global(GlobalSettings {
+            connection: conn(),
+            ..GlobalSettings::default()
+        })
+        .await;
+        assert!(matches!(s.current_status(), ConnStatus::KeyringRefused(_)));
+        let _k = s.poller(Endpoint::Utilization).subscribe("k1");
+        secrets.set_refusing(false);
+        cpu_action(&s).press(&pressing(PressAction::Dsm)).await;
+        eventually("connected after the press", || {
+            matches!(s.current_status(), ConnStatus::Connected { .. })
+        })
+        .await;
+        assert_eq!(s.password_stored(), Some(Stored::Keyring));
     }
 
     #[test]
