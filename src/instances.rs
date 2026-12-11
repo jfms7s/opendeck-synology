@@ -9,8 +9,9 @@ use crate::poller::PollState;
 use crate::render::{dial, key};
 use crate::services::Services;
 use crate::settings::ActionSettings;
+use crate::surface::Surface;
 use dashmap::DashMap;
-use openaction::{Instance, OpenActionResult};
+use openaction::OpenActionResult;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
@@ -127,7 +128,7 @@ async fn render_loop(
         if frames != Frames::Nothing
             && let Some(instance) = openaction::get_instance(id.clone()).await
         {
-            match draw(&instance, metric, &reading, frames).await {
+            match draw(&*instance, metric, &reading, frames).await {
                 Ok(()) => last = Some(reading),
                 Err(e) => log::warn!("drawing {} failed: {e}", metric.uuid()),
             }
@@ -171,7 +172,7 @@ fn frames(last: Option<&Reading>, next: &Reading, is_key: bool) -> Frames {
 }
 
 async fn draw(
-    instance: &Instance,
+    instance: &impl Surface,
     metric: Metric,
     r: &Reading,
     frames: Frames,
@@ -182,11 +183,9 @@ async fn draw(
             // The text is inside the image; clear the native title so
             // OpenDeck doesn't paint a second copy on top.
             if clear_title {
-                instance.set_title(Some(String::new()), None).await?;
+                instance.set_title(String::new()).await?;
             }
-            instance
-                .set_image(Some(key::key_image(metric, r)), None)
-                .await
+            instance.set_image(key::key_image(metric, r)).await
         }
         Frames::DialFeedback => instance.set_feedback(&dial::feedback(metric, r)).await,
     }
@@ -199,6 +198,7 @@ mod tests {
     use crate::secrets::MemoryStore;
     use crate::services::testing::{conn, eventually, healthy_nas, services_with};
     use crate::settings::GlobalSettings;
+    use crate::surface::testing::{RecordingSurface, Sent};
     use std::time::Duration as StdDuration;
 
     #[test]
@@ -221,6 +221,76 @@ mod tests {
             Frames::KeyImage { clear_title: true }
         );
         assert_eq!(frames(None, &a, false), Frames::DialFeedback);
+    }
+
+    fn cpu_37() -> Reading {
+        Reading::new(Metric::Cpu, "37%", crate::metrics::Level::Normal)
+    }
+
+    #[tokio::test]
+    async fn a_first_key_frame_clears_the_title_then_sets_the_image() {
+        let r = cpu_37();
+        let k = RecordingSurface::new("k1");
+        draw(&k, Metric::Cpu, &r, Frames::KeyImage { clear_title: true })
+            .await
+            .unwrap();
+        assert_eq!(
+            k.sent(),
+            [
+                Sent::Title(String::new()),
+                Sent::Image(key::key_image(Metric::Cpu, &r))
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_steady_key_frame_only_sets_the_image() {
+        let r = cpu_37();
+        let k = RecordingSurface::new("k1");
+        draw(&k, Metric::Cpu, &r, Frames::KeyImage { clear_title: false })
+            .await
+            .unwrap();
+        assert_eq!(k.sent(), [Sent::Image(key::key_image(Metric::Cpu, &r))]);
+    }
+
+    #[tokio::test]
+    async fn a_dial_frame_sets_only_the_feedback() {
+        let r = cpu_37();
+        let d = RecordingSurface::new("d1");
+        draw(&d, Metric::Cpu, &r, Frames::DialFeedback)
+            .await
+            .unwrap();
+        assert_eq!(d.sent(), [Sent::Feedback(dial::feedback(Metric::Cpu, &r))]);
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_reading_sends_nothing() {
+        let k = RecordingSurface::new("k1");
+        draw(&k, Metric::Cpu, &cpu_37(), Frames::Nothing)
+            .await
+            .unwrap();
+        assert!(k.sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_title_clear_sends_no_image_and_reports_the_error() {
+        let k = RecordingSurface::failing("k1");
+        let out = draw(
+            &k,
+            Metric::Cpu,
+            &cpu_37(),
+            Frames::KeyImage { clear_title: true },
+        )
+        .await;
+        assert!(out.is_err());
+        assert_eq!(k.sent(), [Sent::Title(String::new())]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_dial_frame_reports_the_error() {
+        let d = RecordingSurface::failing("d1");
+        let out = draw(&d, Metric::Cpu, &cpu_37(), Frames::DialFeedback).await;
+        assert!(out.is_err());
     }
 
     async fn connected_services() -> Arc<Services> {
