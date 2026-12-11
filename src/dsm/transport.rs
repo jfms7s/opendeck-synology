@@ -430,6 +430,48 @@ mod tests {
         );
     }
 
+    /// The transport error for one request answered with `reply`.
+    async fn transport_error_for(reply: String) -> String {
+        let (port, _) = http_server_replying(reply).await;
+        let t = HttpTransport::new(&target(port, false, None)).unwrap();
+        match t.call("entry.cgi", &[("passwd", "dummy")]).await {
+            Err(DsmError::Transport(msg)) => msg,
+            other => panic!("not a transport error: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_http_error_status_is_a_transport_error_without_the_url() {
+        let msg = transport_error_for(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .into(),
+        )
+        .await;
+        assert!(msg.contains("500"), "{msg}");
+        assert!(!msg.contains("webapi") && !msg.contains("dummy"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn a_body_cut_short_is_unreadable() {
+        let msg = transport_error_for(
+            "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"succ".into(),
+        )
+        .await;
+        assert!(msg.starts_with("unreadable response: "), "{msg}");
+        assert!(!msg.contains("webapi"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn a_body_that_is_not_json_is_unreadable() {
+        let body = "<html>login</html>";
+        let msg = transport_error_for(format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ))
+        .await;
+        assert!(msg.starts_with("unreadable response: "), "{msg}");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_nas_that_never_answers_times_out_after_ten_seconds() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
