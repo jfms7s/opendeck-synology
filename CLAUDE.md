@@ -44,3 +44,7 @@ CI also cross-builds aarch64 and starts it under qemu (`aarch64`), runs the macO
 - Behaviour bugs get a failing test first (fake NAS: `dsm::fake::FakeDsm`, fake keyring: `secrets::MemoryStore`; never the real keyring or a real NAS in tests). The one exception is the `#[ignore]`d `keyring_round_trip`, which CI runs on its throwaway macOS runner to prove secrets really persist.
 - User-visible changes go in the README (actions, setup, smoke-test checklist).
 - A change to architecture, platforms, CI jobs or a hard rule also updates the as-built spec in the vault (`specs/2026-09-26-opendeck-synology-design.md`).
+
+## PR quality gate
+
+The PR quality gate fails if duplication, dead code, complexity, cognitive complexity, CRAP or coverage get worse than `.quality-baseline.json`. It also fails if one improved and the baseline wasn't lowered. The fix is to copy the JSON between the `----- BEGIN .quality-baseline.json -----` and `----- END .quality-baseline.json -----` markers in the CI log into `.quality-baseline.json` in the same PR.
