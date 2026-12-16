@@ -347,7 +347,7 @@
 			// An empty or malformed code would only count as a failed sign-in.
 			const [fewest, most] = limits.otpDigits;
 			if (!/^[0-9]+$/.test(code) || code.length < fewest || code.length > most) {
-				$("notice").textContent = "Enter the 6-digit code from your authenticator app.";
+				$("notice").textContent = `Enter the ${fewest} to ${most} digit code from your authenticator app.`;
 				return;
 			}
 			toPlugin({ event: "submitOtp", code });

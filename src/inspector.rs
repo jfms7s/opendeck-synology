@@ -401,7 +401,9 @@ async fn apply(services: &Arc<Services>, req: Request) -> Option<String> {
         Request::SubmitOtp { code } => {
             let code = normalise_otp(&code);
             if !is_otp_code(&code) {
-                return Some("Enter the 6-digit code from your authenticator app.".into());
+                return Some(format!(
+                    "Enter the {OTP_MIN_DIGITS} to {OTP_MAX_DIGITS} digit code from your authenticator app."
+                ));
             }
             if let Err(e) = services.submit_otp(&code).await {
                 log::info!("2FA sign-in failed: {e}");
