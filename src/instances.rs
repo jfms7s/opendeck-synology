@@ -107,8 +107,6 @@ async fn render_loop(
 ) {
     let mut status = services.status();
     let mut display = services.display();
-    // Unchanged readings aren't re-sent, so ten keys don't flood OpenDeck
-    // with identical images every 5 s.
     let mut last: Option<Reading> = None;
     loop {
         let state = rx.borrow_and_update().clone();

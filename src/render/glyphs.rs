@@ -23,7 +23,6 @@ pub fn paths(metric: Metric) -> &'static str {
         Metric::Health => {
             r#"<path d="M12 3l8 3v6c0 4.5-3.4 8.2-8 9-4.6-.8-8-4.5-8-9V6z"/><path d="M8.5 12l2.5 2.5 4.5-5"/>"#
         }
-        // A drive with a read/write arrow beside it.
         Metric::StorageIo => {
             r#"<rect x="3" y="4" width="10" height="16" rx="2"/><path d="M6 16h4M18 4v16M15 7l3-3 3 3M15 17l3 3 3-3"/>"#
         }
@@ -109,7 +108,6 @@ mod tests {
         for m in Metric::ALL {
             std::fs::write(format!("{dir}/{}.svg", icon_name(m)), icon_svg(m)).unwrap();
         }
-        // The plugin's own icon: a NAS is, above all, its storage pool.
         std::fs::write(format!("{dir}/icon.svg"), icon_svg(Metric::Pool)).unwrap();
     }
 }
