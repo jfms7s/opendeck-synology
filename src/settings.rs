@@ -282,8 +282,6 @@ pub enum PressAction {
 /// field would otherwise reset its target, thresholds and view.
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct ActionSettings {
-    // The per-key refresh override (before 0.7.0) is gone;
-    // settings saved with it still load, since unknown fields are ignored.
     pub warn: Option<f64>,
     pub crit: Option<f64>,
     /// Disk, volume or pool id, or a network interface. `None` selects the

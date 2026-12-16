@@ -63,8 +63,6 @@ impl GlobalEventHandler for GlobalEvents {
     }
 }
 
-// Two workers are plenty for one NAS connection and a handful of keys;
-// keyring calls run on the blocking pool.
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> OpenActionResult<()> {
     // A start-and-exit check that needs no OpenDeck (the release workflow

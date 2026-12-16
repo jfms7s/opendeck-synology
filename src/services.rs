@@ -34,7 +34,6 @@ const KEYRING_RETRY: Duration = if cfg!(test) {
 };
 /// Retries before waiting for the user (each read may show an unlock prompt).
 const KEYRING_RETRIES: u32 = 5;
-/// A keyring call taking longer than this is taken to wait on a prompt.
 /// How long after a DSM version lookup that never reached DSM the next
 /// poll may try again: at most one extra request per minute.
 const FIRMWARE_RETRY: Duration = if cfg!(test) {
@@ -42,6 +41,7 @@ const FIRMWARE_RETRY: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(60)
 };
+/// A keyring call taking longer than this is taken to wait on a prompt.
 const KEYRING_PATIENCE: Duration = if cfg!(test) {
     Duration::from_millis(50)
 } else {
@@ -1829,7 +1829,7 @@ mod tests {
     /// Longer than the whole retry schedule under test (20+40+80+160+320 ms).
     const PAST_THE_SCHEDULE: Duration = Duration::from_millis(1500);
 
-    /// Mutant F: the retry bound. One failed attempt plus `KEYRING_RETRIES`
+    /// The retry bound. One failed attempt plus `KEYRING_RETRIES`
     /// retries, then it waits for the user (each read may show a prompt).
     #[tokio::test(flavor = "multi_thread")]
     async fn an_unreadable_keyring_is_retried_a_bounded_number_of_times() {
@@ -1880,7 +1880,7 @@ mod tests {
         );
     }
 
-    /// Mutant D2: a retry scheduled for a connection the user has since
+    /// A retry scheduled for a connection the user has since
     /// replaced must not reconnect the new one. The first connection's
     /// failure schedules a retry at +20 ms; the new connection is saved
     /// before it fires and has its own budget: one attempt plus
@@ -1918,7 +1918,7 @@ mod tests {
         );
     }
 
-    /// Mutant P: after a successful read, a later keyring outage (here on
+    /// After a successful read, a later keyring outage (here on
     /// a re-save) gets the full schedule again: every reconnect but a
     /// retry's own starts a fresh budget.
     #[tokio::test(flavor = "multi_thread")]
@@ -1944,7 +1944,7 @@ mod tests {
         assert_eq!(secrets.reads_of(&pw) - before, 1 + KEYRING_RETRIES as usize);
     }
 
-    /// Mutant V: the old session is logged out only once `connect` has
+    /// The old session is logged out only once `connect` has
     /// moved the pollers off it. The new connection's password read waits
     /// on a prompt; meanwhile nothing may log the old session out.
     #[tokio::test(flavor = "multi_thread")]
@@ -1979,7 +1979,7 @@ mod tests {
         eventually("the old session is logged out", || logouts(&nas) == ["s1"]).await;
     }
 
-    /// Mutant N: a legacy `account@host` entry never overwrites a newer
+    /// A legacy `account@host` entry never overwrites a newer
     /// entry under the scoped name (say after a downgrade and re-upgrade).
     #[tokio::test(flavor = "multi_thread")]
     async fn a_legacy_keyring_entry_never_overwrites_a_newer_scoped_one() {

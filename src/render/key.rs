@@ -1,9 +1,5 @@
 //! A key's image: glyph and title on top, the value large in the middle,
 //! the subject small at the bottom, on a background tinted by level.
-//!
-//! Text is drawn inside the image rather than sent as the native title:
-//! OpenDeck paints native titles with each key's own font and size on top
-//! of the image, which on a small key is hard to read.
 
 use crate::metric::Metric;
 use crate::metrics::{Level, Reading};

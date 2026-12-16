@@ -45,8 +45,6 @@ impl HttpTransport {
             .timeout(TIMEOUT)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            // The pollers take turns on one NAS: one idle connection is
-            // enough, and the NAS isn't left holding a socket per endpoint.
             .pool_max_idle_per_host(1);
         if target.https {
             let v = Arc::new(PinningVerifier::with_system_roots(

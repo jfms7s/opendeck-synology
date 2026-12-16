@@ -1,10 +1,7 @@
 # cargo-mutants settings (CI: opendeck-plugin-ci's reusable mutation.yml; README "Mutation testing").
 # A mutant gets 3x the unmutated test time before it counts as timed out.
 timeout_multiplier = 3.0
-# Scope: the core modules (dsm/, services, secrets, poller, settings, status, logging,
-# inspector). A run over all of src/ took more than 45 minutes locally (907 mutants;
-# broken discovery or connect mutants each wait out the 20 s test timeout), so the
-# presentation and key glue below are left out (their unit tests still run in CI).
+# Presentation and key glue are left out (their unit tests still run in CI).
 exclude_globs = [
   "src/metrics.rs",   # poll state -> Reading (pure display mapping)
   "src/metric.rs",    # the action catalogue
