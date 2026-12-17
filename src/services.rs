@@ -1,5 +1,5 @@
 //! The plugin's shared state: the connection settings, the one DSM
-//! session, the four endpoint pollers every key and dial subscribes to, and
+//! session, the five endpoint pollers every key and dial subscribes to, and
 //! the connection status they all watch.
 //!
 //! One "connection epoch" ties it together: it moves on whenever the session
@@ -8,7 +8,7 @@
 //! an old connection lands on the new one. What belongs to one connection
 //! (epoch, session, where the password was found, keyring retries used) is
 //! one `ConnectionState`, which `reconnect` replaces whole; operations on all
-//! four pollers go through `Pollers`.
+//! five pollers go through `Pollers`.
 
 use crate::dsm::api::{AUTH, INFO};
 use crate::dsm::endpoint::Endpoint;
@@ -79,8 +79,8 @@ struct ConnectionState {
     keyring_retries: u32,
 }
 
-/// The four endpoint pollers, one per `Endpoint`.
-pub struct Pollers([Poller<Payload>; 4]);
+/// The five endpoint pollers, one per `Endpoint`.
+pub struct Pollers([Poller<Payload>; 5]);
 
 impl Pollers {
     fn new() -> Self {

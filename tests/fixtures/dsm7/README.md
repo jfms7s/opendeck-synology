@@ -18,3 +18,9 @@ purpose, and the volume's numbers are strings, as DSM sometimes sends them.
 
 The recordings themselves stay out of git (see `.gitignore`): even redacted,
 they describe one real NAS.
+
+`lun_list.json` and `lun_snapshots.json` (the `data` of `SYNO.Core.ISCSI.LUN`
+`list` and `list_snapshot`) follow the field names of ansible-management's
+`synology_lun_snapshots` module and Synology's CSI driver (`LunInfo`,
+`SnapshotInfo`). They are NOT a recording from this NAS (none exists yet);
+every value is made up. One `create_time` is a numeric string on purpose.

@@ -15,6 +15,7 @@ pub const UTILIZATION: &str = "SYNO.Core.System.Utilization";
 pub const SYSTEM: &str = "SYNO.Core.System";
 pub const STORAGE: &str = "SYNO.Storage.CGI.Storage";
 pub const UPGRADE: &str = "SYNO.Core.Upgrade.Server";
+pub const LUN: &str = "SYNO.Core.ISCSI.LUN";
 
 /// The Auth version this plugin is written against.
 const AUTH_VERSION: u64 = 6;

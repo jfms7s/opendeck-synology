@@ -859,6 +859,7 @@ mod tests {
             Endpoint::SystemInfo => system(fixture("system.json")),
             Endpoint::Storage => storage("storage.json"),
             Endpoint::Update => Payload::Update(parse_update(&fixture("update.json")).unwrap()),
+            Endpoint::Lun => unreachable!("no LUN metric yet"),
         }
     }
 

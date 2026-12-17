@@ -1,0 +1,31 @@
+{
+  "snapshots": [
+    {
+      "name": "snap-old",
+      "uuid": "10000000-0000-0000-0000-000000000001",
+      "parent_uuid": "00000000-0000-0000-0000-000000000001",
+      "status": "normal",
+      "total_size": 1073741824,
+      "create_time": 1759900000,
+      "root_path": "/volume1"
+    },
+    {
+      "name": "snap-new",
+      "uuid": "10000000-0000-0000-0000-000000000002",
+      "parent_uuid": "00000000-0000-0000-0000-000000000001",
+      "status": "normal",
+      "total_size": 1073741824,
+      "create_time": 1760000000,
+      "root_path": "/volume1"
+    },
+    {
+      "name": "snap-newest",
+      "uuid": "10000000-0000-0000-0000-000000000003",
+      "parent_uuid": "00000000-0000-0000-0000-000000000001",
+      "status": "normal",
+      "total_size": 1073741824,
+      "create_time": "1760000300",
+      "root_path": "/volume1"
+    }
+  ]
+}
