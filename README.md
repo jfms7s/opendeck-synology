@@ -50,13 +50,13 @@ adds no request to the NAS.
 
 **iSCSI LUNs** shows each LUN's state and the age of its newest snapshot. A LUN turns red
 when it is degraded or crashed and amber for any other state that is not normal (an unknown
-word included); when its state is normal, it turns amber or red when the newest snapshot is
-older than the warn or critical threshold (default 26 / 50 h, so a nightly snapshot goes
+word included), and amber or red when its newest snapshot is older than the warn or
+critical threshold (default 26 / 50 h, so a nightly snapshot goes
 amber after one missed run). A LUN with no snapshot, or whose snapshots could not be read,
 is amber (`No snap`, `N/A`). The key shows the oldest age while all is well and otherwise
 the worst LUN by name; set a target to follow one LUN. LUNs past the 32nd are only counted
-(`+N more`). It needs an account allowed to read SAN Manager (otherwise the key shows
-`Denied`; the other keys are unaffected). It only reads: it never takes or deletes
+(`+N more`). It needs an account allowed to read SAN Manager's LUNs and their snapshots
+(otherwise the key shows `Denied`; the other keys are unaffected). It only reads: it never takes or deletes
 snapshots.
 
 When the NAS stops answering, keys keep the last value and turn grey with a `!` after

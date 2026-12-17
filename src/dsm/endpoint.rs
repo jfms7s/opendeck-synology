@@ -4,7 +4,7 @@
 use crate::dsm::api::{LUN, STORAGE, SYSTEM, UPGRADE, UTILIZATION};
 use crate::dsm::error::DsmError;
 use crate::dsm::model::{self, Payload, SnapshotAge};
-use crate::dsm::session::Session;
+use crate::dsm::session::{SESSION_LOST, Session};
 use serde_json::Value;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -103,10 +103,15 @@ impl Endpoint {
     }
 }
 
-/// Asks `list_snapshot` for each LUN with a uuid, one after the other. A
-/// failure that is the connection's (transport, or one that needs the user)
-/// fails the fetch; any other failure or unreadable answer leaves that LUN's
-/// snapshot `Unknown`.
+/// Asks `list_snapshot` for each LUN with a uuid, one after the other.
+/// What is about one LUN (a DSM error code of its own, an unreadable
+/// answer) leaves that LUN's snapshot `Unknown`. What is about the account
+/// or the connection fails the fetch, so the key says so and the loop
+/// stops at once: a transport failure, an error that needs the user, a
+/// denial (the key shows `Denied`; the session remembers it per method, so
+/// later polls don't sign in again) and a session-lost code that survived
+/// the session's own re-login (asking the next LUN would only sign in
+/// again, up to once per LUN).
 async fn fill_snapshots(session: &Session, luns: &mut [model::Lun]) -> Result<(), DsmError> {
     for lun in luns {
         let Some(uuid) = &lun.uuid else { continue };
@@ -119,11 +124,20 @@ async fn fill_snapshots(session: &Session, luns: &mut [model::Lun]) -> Result<()
             Ok(data) => {
                 lun.snapshot = model::newest_snapshot(&data).unwrap_or(SnapshotAge::Unknown);
             }
-            Err(e) if e.needs_user() || matches!(e, DsmError::Transport(_)) => return Err(e),
+            Err(e) if fails_the_poll(&e) => return Err(e),
             Err(_) => lun.snapshot = SnapshotAge::Unknown,
         }
     }
     Ok(())
+}
+
+fn fails_the_poll(e: &DsmError) -> bool {
+    e.needs_user()
+        || match e {
+            DsmError::Transport(_) | DsmError::Permission { .. } => true,
+            DsmError::Api { code, .. } => SESSION_LOST.contains(code),
+            _ => false,
+        }
 }
 
 #[cfg(test)]
@@ -283,6 +297,37 @@ mod tests {
         );
         assert_eq!((l.luns.len(), l.more), (32, 8));
         assert_eq!(snap_requests(&fake).len(), 32);
+    }
+
+    #[tokio::test]
+    async fn a_denied_snapshot_call_fails_the_fetch_and_stops_asking() {
+        let fake = nas(fixture("dsm7/lun_list.json"), |_| Err(105));
+        let s = session_on(fake.clone());
+        assert!(matches!(
+            Endpoint::Lun.fetch(&s).await,
+            Err(DsmError::Permission { .. })
+        ));
+        // The first LUN's 105 gets the session's one re-login, then no
+        // other LUN is asked.
+        assert_eq!(snap_requests(&fake).len(), 2);
+        // The next poll believes the denial: `list` works, `list_snapshot`
+        // is not retried behind a new login.
+        let logins = fake.count("login");
+        assert!(Endpoint::Lun.fetch(&s).await.is_err());
+        assert_eq!(fake.count("login"), logins);
+    }
+
+    #[tokio::test]
+    async fn a_lasting_session_lost_code_fails_the_fetch_after_one_lun() {
+        for code in SESSION_LOST {
+            let fake = nas(fixture("dsm7/lun_list.json"), move |_| Err(code));
+            let s = session_on(fake.clone());
+            assert!(
+                matches!(Endpoint::Lun.fetch(&s).await, Err(DsmError::Api { code: c, .. }) if c == code),
+                "{code}"
+            );
+            assert_eq!(snap_requests(&fake).len(), 2, "{code}: one LUN, two tries");
+        }
     }
 
     #[tokio::test]
