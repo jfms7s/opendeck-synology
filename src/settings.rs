@@ -275,7 +275,7 @@ pub enum PressAction {
     Dsm,
 }
 
-/// One key's or dial's settings. A single struct serves all eleven actions;
+/// One key's or dial's settings. A single struct serves all twelve actions;
 /// each reads only the fields that apply to it. Deserialising is lenient
 /// (see the `Deserialize` impl): openaction falls back to
 /// `Default::default()` for the whole key on any error, so one unreadable

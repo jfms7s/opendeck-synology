@@ -26,6 +26,10 @@ pub fn paths(metric: Metric) -> &'static str {
         Metric::StorageIo => {
             r#"<rect x="3" y="4" width="10" height="16" rx="2"/><path d="M6 16h4M18 4v16M15 7l3-3 3 3M15 17l3 3 3-3"/>"#
         }
+        // A disk with a small clock: the LUN and the age of its snapshot.
+        Metric::Lun => {
+            r#"<ellipse cx="10" cy="5" rx="7" ry="2.5"/><path d="M3 5v11c0 1.4 3.1 2.5 7 2.5M17 5v4M3 10.5c0 1.4 3.1 2.5 7 2.5"/><circle cx="17" cy="17" r="5"/><path d="M17 14.5V17l2 1.2"/>"#
+        }
         Metric::Update => r#"<path d="M12 3v12M7 10l5 5 5-5M4 20h16"/>"#,
     }
 }
