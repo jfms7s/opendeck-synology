@@ -3,35 +3,61 @@
 use crate::metric::Metric;
 use crate::render::TEXT;
 
+/// System and disk temperature share it.
+const THERMOMETER: &str =
+    r#"<path d="M14 14.8V4a2 2 0 0 0-4 0v10.8a4 4 0 1 0 4 0z"/><path d="M12 18v-6"/>"#;
+
+/// Each metric's glyph. A table rather than a `match`, so adding a metric
+/// adds a row, not a branch; `every_metric_has_exactly_one_glyph` checks
+/// the table is complete.
+const GLYPHS: [(Metric, &str); 12] = [
+    (
+        Metric::Cpu,
+        r#"<rect x="6" y="6" width="12" height="12" rx="1"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>"#,
+    ),
+    (
+        Metric::Ram,
+        r#"<rect x="2" y="7" width="20" height="10" rx="1"/><path d="M6 11v2M10 11v2M14 11v2M18 11v2M5 17v3M19 17v3"/>"#,
+    ),
+    (
+        Metric::Network,
+        r#"<path d="M7 4v14M3 14l4 4 4-4M17 20V6M13 10l4-4 4 4"/>"#,
+    ),
+    (Metric::SysTemp, THERMOMETER),
+    (Metric::DiskTemp, THERMOMETER),
+    (Metric::DiskHealth, r#"<path d="M3 12h4l2-5 4 10 2-5h6"/>"#),
+    (
+        Metric::Volume,
+        r#"<ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>"#,
+    ),
+    (
+        Metric::Pool,
+        r#"<path d="M12 3l9 5-9 5-9-5z"/><path d="M3 13l9 5 9-5"/>"#,
+    ),
+    (
+        Metric::Health,
+        r#"<path d="M12 3l8 3v6c0 4.5-3.4 8.2-8 9-4.6-.8-8-4.5-8-9V6z"/><path d="M8.5 12l2.5 2.5 4.5-5"/>"#,
+    ),
+    (
+        Metric::StorageIo,
+        r#"<rect x="3" y="4" width="10" height="16" rx="2"/><path d="M6 16h4M18 4v16M15 7l3-3 3 3M15 17l3 3 3-3"/>"#,
+    ),
+    // A disk with a small clock: the LUN and the age of its snapshot.
+    (
+        Metric::Lun,
+        r#"<ellipse cx="10" cy="5" rx="7" ry="2.5"/><path d="M3 5v11c0 1.4 3.1 2.5 7 2.5M17 5v4M3 10.5c0 1.4 3.1 2.5 7 2.5"/><circle cx="17" cy="17" r="5"/><path d="M17 14.5V17l2 1.2"/>"#,
+    ),
+    (
+        Metric::Update,
+        r#"<path d="M12 3v12M7 10l5 5 5-5M4 20h16"/>"#,
+    ),
+];
+
 pub fn paths(metric: Metric) -> &'static str {
-    match metric {
-        Metric::Cpu => {
-            r#"<rect x="6" y="6" width="12" height="12" rx="1"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>"#
-        }
-        Metric::Ram => {
-            r#"<rect x="2" y="7" width="20" height="10" rx="1"/><path d="M6 11v2M10 11v2M14 11v2M18 11v2M5 17v3M19 17v3"/>"#
-        }
-        Metric::Network => r#"<path d="M7 4v14M3 14l4 4 4-4M17 20V6M13 10l4-4 4 4"/>"#,
-        Metric::SysTemp | Metric::DiskTemp => {
-            r#"<path d="M14 14.8V4a2 2 0 0 0-4 0v10.8a4 4 0 1 0 4 0z"/><path d="M12 18v-6"/>"#
-        }
-        Metric::DiskHealth => r#"<path d="M3 12h4l2-5 4 10 2-5h6"/>"#,
-        Metric::Volume => {
-            r#"<ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>"#
-        }
-        Metric::Pool => r#"<path d="M12 3l9 5-9 5-9-5z"/><path d="M3 13l9 5 9-5"/>"#,
-        Metric::Health => {
-            r#"<path d="M12 3l8 3v6c0 4.5-3.4 8.2-8 9-4.6-.8-8-4.5-8-9V6z"/><path d="M8.5 12l2.5 2.5 4.5-5"/>"#
-        }
-        Metric::StorageIo => {
-            r#"<rect x="3" y="4" width="10" height="16" rx="2"/><path d="M6 16h4M18 4v16M15 7l3-3 3 3M15 17l3 3 3-3"/>"#
-        }
-        // A disk with a small clock: the LUN and the age of its snapshot.
-        Metric::Lun => {
-            r#"<ellipse cx="10" cy="5" rx="7" ry="2.5"/><path d="M3 5v11c0 1.4 3.1 2.5 7 2.5M17 5v4M3 10.5c0 1.4 3.1 2.5 7 2.5"/><circle cx="17" cy="17" r="5"/><path d="M17 14.5V17l2 1.2"/>"#
-        }
-        Metric::Update => r#"<path d="M12 3v12M7 10l5 5 5-5M4 20h16"/>"#,
-    }
+    GLYPHS
+        .iter()
+        .find(|(m, _)| *m == metric)
+        .map_or("", |(_, p)| p)
 }
 
 /// The glyph's paths in its stroke style - defined once for every use.
@@ -100,6 +126,16 @@ mod tests {
         }
         let plugin = std::fs::read_to_string(format!("{dir}/icon.svg")).unwrap();
         assert_eq!(plugin, icon_svg(Metric::Pool));
+    }
+
+    #[test]
+    fn every_metric_has_exactly_one_glyph() {
+        for m in Metric::ALL {
+            let n = GLYPHS.iter().filter(|(g, _)| *g == m).count();
+            assert_eq!(n, 1, "{m:?}");
+            assert!(!paths(m).is_empty(), "{m:?}");
+        }
+        assert_eq!(GLYPHS.len(), Metric::ALL.len());
     }
 
     /// Writes the SVG sources of the PNG icons. Use `scripts/render-icons.sh`,
