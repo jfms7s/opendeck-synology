@@ -3,7 +3,8 @@
 
 use crate::dsm::error::{AuthError, DsmError};
 use crate::dsm::model::{
-    Disk, Payload, Pool, Storage, SystemInfo, UpdateStatus, Utilization, Volume,
+    Disk, Lun, Luns, Payload, Pool, SnapshotAge, Storage, SystemInfo, UpdateStatus, Utilization,
+    Volume,
 };
 use crate::format;
 use crate::metric::{Axis, Metric};
@@ -158,6 +159,12 @@ fn as_storage(p: &Payload) -> Option<&Storage> {
         _ => None,
     }
 }
+fn as_luns(p: &Payload) -> Option<&Luns> {
+    match p {
+        Payload::Luns(l) => Some(l),
+        _ => None,
+    }
+}
 fn as_update(p: &Payload) -> Option<&UpdateStatus> {
     match p {
         Payload::Update(u) => Some(u),
@@ -179,6 +186,7 @@ fn value_reading(metric: Metric, p: &Payload, v: &ActionSettings, unit: TempUnit
         Metric::Volume => as_storage(p).map(|s| volume(s, v)),
         Metric::Pool => as_storage(p).map(|s| pool(s, v)),
         Metric::Health => as_storage(p).map(|s| health(s, v, unit)),
+        Metric::Lun => as_luns(p).map(|l| lun(l, v)),
         Metric::Update => as_update(p).map(update),
     };
     reading.unwrap_or_else(|| Reading::new(metric, "Error", Level::Error))
@@ -371,6 +379,7 @@ fn rotation_targets(metric: Metric, s: &Storage) -> Vec<Option<String>> {
         | Metric::Network
         | Metric::SysTemp
         | Metric::StorageIo
+        | Metric::Lun
         | Metric::Update => Vec::new(),
     }
 }
@@ -698,6 +707,118 @@ fn health(s: &Storage, v: &ActionSettings, unit: TempUnit) -> Reading {
         .pager(pos, of)
 }
 
+/// One LUN as a key shows it: its colour, its word and, when the snapshot
+/// age is known and the state is normal, that age in seconds.
+struct LunShown {
+    level: Level,
+    word: String,
+    age_s: Option<u64>,
+}
+
+/// Whole hours under 48 h, whole days from then on.
+fn age_word(age_s: u64) -> String {
+    let hours = age_s / 3600;
+    if hours < 48 {
+        format!("{hours} h")
+    } else {
+        format!("{} d", hours / 24)
+    }
+}
+
+/// The state first (like volumes and pools: an unknown word is a warning),
+/// then the newest snapshot's age against the thresholds. A bad state names
+/// itself, but never hides a worse snapshot colour.
+fn lun_shown(l: &Lun, checked_at: u64, v: &ActionSettings) -> LunShown {
+    let (snap_level, snap_word, age_s) = match l.snapshot {
+        SnapshotAge::At(t) => {
+            let age_s = checked_at.saturating_sub(t);
+            let level = level_for((age_s / 3600) as f64, thresholds(Metric::Lun, v));
+            (level, age_word(age_s), Some(age_s))
+        }
+        SnapshotAge::None => (Level::Warn, "No snap".to_string(), None),
+        SnapshotAge::Unknown => (Level::Warn, "N/A".to_string(), None),
+    };
+    let state = state_level(&l.status);
+    if state == Level::Normal {
+        return LunShown {
+            level: snap_level,
+            word: snap_word,
+            age_s,
+        };
+    }
+    let word = if l.status == "unknown" {
+        "N/A".to_string()
+    } else {
+        capitalize(&l.status)
+    };
+    LunShown {
+        level: state.max(snap_level),
+        word,
+        age_s: None,
+    }
+}
+
+fn lun_id(l: &Lun) -> String {
+    l.uuid.clone().unwrap_or_else(|| l.name.clone())
+}
+
+/// The LUNs the dial steps through, then the summary (`None`).
+fn lun_cycle(l: &Luns) -> Vec<Option<String>> {
+    l.luns
+        .iter()
+        .map(|x| Some(lun_id(x)))
+        .chain([None])
+        .collect()
+}
+
+/// The LUN shown: the saved target if it is still there, else the summary.
+fn lun_resolved(l: &Luns, v: &ActionSettings) -> Option<String> {
+    v.target
+        .clone()
+        .filter(|t| l.luns.iter().any(|x| lun_id(x) == *t))
+}
+
+/// Per-LUN state and newest-snapshot age; see the README for the colours.
+fn lun(l: &Luns, v: &ActionSettings) -> Reading {
+    let cycle = lun_cycle(l);
+    let selected = lun_resolved(l, v);
+    let pos = index_of(&cycle, &selected);
+    let of = cycle.len();
+    let shown: Vec<LunShown> = l
+        .luns
+        .iter()
+        .map(|x| lun_shown(x, l.checked_at, v))
+        .collect();
+    if let Some(i) = l.luns.iter().position(|x| Some(lun_id(x)) == selected) {
+        let s = &shown[i];
+        return Reading::new(Metric::Lun, s.word.clone(), s.level)
+            .subject(l.luns[i].name.clone())
+            .pager(pos, of);
+    }
+    // `rev` so that among equally bad LUNs the first one is named.
+    let Some(worst) = shown.iter().enumerate().rev().max_by_key(|(_, s)| s.level) else {
+        return Reading::new(Metric::Lun, "N/A", Level::Normal).subject("No LUNs");
+    };
+    let (i, w) = worst;
+    if w.level != Level::Normal {
+        return Reading::new(Metric::Lun, w.word.clone(), w.level)
+            .subject(l.luns[i].name.clone())
+            .pager(pos, of);
+    }
+    let oldest = shown.iter().filter_map(|s| s.age_s).max();
+    let mut subject = count(l.luns.len(), "LUN");
+    if l.more > 0 {
+        subject.push_str(&format!(" +{} more", l.more));
+    }
+    Reading::new(
+        Metric::Lun,
+        oldest.map_or_else(|| "N/A".to_string(), age_word),
+        Level::Normal,
+    )
+    .subject(subject)
+    .pager(pos, of)
+}
+
 fn update(u: &UpdateStatus) -> Reading {
     if u.available {
         Reading::new(Metric::Update, "Update", Level::Warn)
@@ -736,14 +857,20 @@ pub fn rotate(metric: Metric, view: &mut ActionSettings, latest: Option<&Payload
             view.io_view = IO_VIEWS[step(index_of(&IO_VIEWS, &view.io_view), IO_VIEWS.len(), ticks)]
         }
         Axis::Target | Axis::Problem => {
-            let Some(Payload::Storage(s)) = latest else {
-                return;
+            let (cycle, current) = match latest {
+                Some(Payload::Storage(s)) => (
+                    rotation_targets(metric, s),
+                    resolved_target(metric, s, view),
+                ),
+                Some(Payload::Luns(l)) if metric == Metric::Lun => {
+                    (lun_cycle(l), lun_resolved(l, view))
+                }
+                _ => return,
             };
-            let cycle = rotation_targets(metric, s);
             if cycle.is_empty() {
                 return;
             }
-            let i = index_of(&cycle, &resolved_target(metric, s, view));
+            let i = index_of(&cycle, &current);
             view.target = cycle[step(i, cycle.len(), ticks)].clone();
         }
     }
@@ -790,6 +917,11 @@ pub fn target_options(metric: Metric, p: &Payload) -> Vec<(Option<String>, Strin
             s.pools
                 .iter()
                 .map(|x| (Some(x.id.clone()), x.name.clone()))
+                .collect()
+        }),
+        Metric::Lun => as_luns(p).map(|l| {
+            std::iter::once((None, "All LUNs".to_string()))
+                .chain(l.luns.iter().map(|x| (Some(lun_id(x)), x.name.clone())))
                 .collect()
         }),
         // No `target` field (`Fields::target`): no dropdown.
@@ -851,6 +983,26 @@ mod tests {
         ActionSettings::default()
     }
 
+    /// Three normal LUNs whose newest snapshots are the given seconds old
+    /// (`None`: no snapshots), checked at a fixed time.
+    fn sample_luns(ages: &[Option<u64>]) -> Luns {
+        const NOW: u64 = 1_800_000_000;
+        Luns {
+            luns: ages
+                .iter()
+                .enumerate()
+                .map(|(i, a)| Lun {
+                    uuid: Some(format!("uuid-{}", i + 1)),
+                    name: format!("lun{}", i + 1),
+                    status: "normal".into(),
+                    snapshot: a.map_or(SnapshotAge::None, |a| SnapshotAge::At(NOW - a)),
+                })
+                .collect(),
+            more: 0,
+            checked_at: NOW,
+        }
+    }
+
     /// The fixture payload of each endpoint.
     fn fixture_for(e: crate::metric::Endpoint) -> Payload {
         use crate::metric::Endpoint;
@@ -859,6 +1011,7 @@ mod tests {
             Endpoint::SystemInfo => system(fixture("system.json")),
             Endpoint::Storage => storage("storage.json"),
             Endpoint::Update => Payload::Update(parse_update(&fixture("update.json")).unwrap()),
+            Endpoint::Lun => Payload::Luns(sample_luns(&[Some(3 * 3600); 3])),
         }
     }
 
@@ -1684,6 +1837,140 @@ mod tests {
     }
     fn shown(r: &Reading) -> (&str, &str, Level) {
         (r.value.as_str(), r.subject.as_str(), r.level)
+    }
+
+    const H: u64 = 3600;
+    fn lun_read(l: Luns, target: Option<&str>) -> Reading {
+        let mut v = view();
+        v.target = target.map(String::from);
+        read_as(Metric::Lun, Payload::Luns(l), &v)
+    }
+
+    #[test]
+    fn luns_all_fresh_are_normal_with_the_oldest_age() {
+        let r = lun_read(sample_luns(&[Some(H), Some(3 * H), Some(2 * H)]), None);
+        assert_eq!(shown(&r), ("3 h", "3 LUNs", Level::Normal));
+        assert_eq!(r.pager, Some((3, 4)));
+        let r = lun_read(sample_luns(&[Some(H)]), None);
+        assert_eq!(shown(&r), ("1 h", "1 LUN", Level::Normal));
+        assert_eq!(r.pager, Some((1, 2)), "the LUN, then the summary");
+    }
+
+    #[test]
+    fn a_stale_snapshot_names_its_lun_and_colours_by_age() {
+        let r = lun_read(sample_luns(&[Some(H), Some(30 * H), Some(2 * H)]), None);
+        assert_eq!(shown(&r), ("30 h", "lun2", Level::Warn));
+        let r = lun_read(sample_luns(&[Some(H), Some(30 * H), Some(60 * H)]), None);
+        assert_eq!(shown(&r), ("2 d", "lun3", Level::Crit));
+        let r = lun_read(sample_luns(&[Some(47 * H + 3599), Some(48 * H)]), None);
+        assert_eq!(r.subject, "lun1", "47 h 59 min is still hours: {r:?}");
+        assert_eq!(r.value, "47 h");
+    }
+
+    #[test]
+    fn lun_state_words_and_missing_snapshots() {
+        let with = |f: &dyn Fn(&mut Lun)| {
+            let mut l = sample_luns(&[Some(H), Some(H)]);
+            f(&mut l.luns[1]);
+            lun_read(l, None)
+        };
+        let r = with(&|x| x.status = "crashed".into());
+        assert_eq!(shown(&r), ("Crashed", "lun2", Level::Crit));
+        let r = with(&|x| x.status = "busy".into());
+        assert_eq!(shown(&r), ("Busy", "lun2", Level::Warn));
+        let r = with(&|x| x.status = "unknown".into());
+        assert_eq!(shown(&r), ("N/A", "lun2", Level::Warn));
+        let r = with(&|x| x.snapshot = SnapshotAge::None);
+        assert_eq!(shown(&r), ("No snap", "lun2", Level::Warn));
+        let r = with(&|x| x.snapshot = SnapshotAge::Unknown);
+        assert_eq!(shown(&r), ("N/A", "lun2", Level::Warn));
+        // A bad state names itself but a worse snapshot colour still counts.
+        let r = with(&|x| {
+            x.status = "busy".into();
+            x.snapshot = SnapshotAge::At(0);
+        });
+        assert_eq!(shown(&r), ("Busy", "lun2", Level::Crit));
+    }
+
+    #[test]
+    fn among_equally_bad_luns_the_first_is_named() {
+        let r = lun_read(sample_luns(&[Some(H), None, None]), None);
+        assert_eq!(shown(&r), ("No snap", "lun2", Level::Warn));
+    }
+
+    #[test]
+    fn no_luns_is_na_not_zero_and_extra_luns_are_counted() {
+        let r = lun_read(sample_luns(&[]), None);
+        assert_eq!(shown(&r), ("N/A", "No LUNs", Level::Normal));
+        assert_eq!(r.pager, None);
+        let mut l = sample_luns(&[Some(H), Some(H)]);
+        l.more = 5;
+        assert_eq!(lun_read(l, None).subject, "2 LUNs +5 more");
+    }
+
+    #[test]
+    fn lun_thresholds_can_be_overridden_and_the_future_is_zero_hours() {
+        let l = sample_luns(&[Some(30 * H)]);
+        let mut v = view();
+        v.warn = Some(40.0);
+        v.crit = Some(48.0);
+        let r = read_as(Metric::Lun, Payload::Luns(l.clone()), &v);
+        assert_eq!(shown(&r), ("30 h", "1 LUN", Level::Normal));
+        v.warn = Some(10.0);
+        v.crit = Some(30.0);
+        let r = read_as(Metric::Lun, Payload::Luns(l), &v);
+        assert_eq!(shown(&r), ("30 h", "lun1", Level::Crit));
+        let mut l = sample_luns(&[Some(H)]);
+        l.luns[0].snapshot = SnapshotAge::At(l.checked_at + 500);
+        assert_eq!(shown(&lun_read(l, None)), ("0 h", "1 LUN", Level::Normal));
+    }
+
+    #[test]
+    fn a_selected_lun_shows_itself_at_its_own_level() {
+        let l = sample_luns(&[Some(H), Some(60 * H), Some(2 * H)]);
+        let r = lun_read(l.clone(), Some("uuid-3"));
+        assert_eq!(shown(&r), ("2 h", "lun3", Level::Normal));
+        assert_eq!(r.pager, Some((2, 4)));
+        let r = lun_read(l.clone(), Some("uuid-2"));
+        assert_eq!(shown(&r), ("2 d", "lun2", Level::Crit));
+        // A target no longer there falls back to the summary.
+        let r = lun_read(l, Some("gone"));
+        assert_eq!(shown(&r), ("2 d", "lun2", Level::Crit));
+        assert_eq!(r.pager, Some((3, 4)));
+    }
+
+    #[test]
+    fn a_lun_without_a_uuid_is_targeted_by_name() {
+        let mut l = sample_luns(&[Some(H), Some(5 * H)]);
+        l.luns[1].uuid = None;
+        let p = Payload::Luns(l);
+        assert_eq!(
+            target_options(Metric::Lun, &p)[2].0.as_deref(),
+            Some("lun2")
+        );
+        let Payload::Luns(l) = p else { unreachable!() };
+        assert_eq!(lun_read(l, Some("lun2")).value, "5 h");
+    }
+
+    #[test]
+    fn lun_rotation_walks_the_luns_then_the_summary() {
+        let p = Payload::Luns(sample_luns(&[Some(H), Some(H), Some(H)]));
+        let mut v = view();
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            rotate(Metric::Lun, &mut v, Some(&p), 1);
+            seen.push(v.target.clone());
+        }
+        let id = |n: &str| Some(n.to_string());
+        assert_eq!(
+            seen,
+            [id("uuid-1"), id("uuid-2"), id("uuid-3"), None, id("uuid-1")]
+        );
+        rotate(Metric::Lun, &mut v, Some(&p), -1);
+        assert_eq!(v.target, None);
+        let opts = target_options(Metric::Lun, &p);
+        assert_eq!(opts[0], (None, "All LUNs".to_string()));
+        assert_eq!(opts.len(), 4);
     }
 
     #[test]

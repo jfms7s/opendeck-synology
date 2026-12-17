@@ -52,12 +52,13 @@ pub enum Metric {
     Pool,
     Health,
     StorageIo,
+    Lun,
     Update,
 }
 
 impl Metric {
     #[cfg(test)]
-    pub const ALL: [Metric; 11] = [
+    pub const ALL: [Metric; 12] = [
         Self::Cpu,
         Self::Ram,
         Self::Network,
@@ -68,6 +69,7 @@ impl Metric {
         Self::Pool,
         Self::Health,
         Self::StorageIo,
+        Self::Lun,
         Self::Update,
     ];
 
@@ -78,6 +80,7 @@ impl Metric {
             Self::DiskTemp | Self::DiskHealth | Self::Volume | Self::Pool | Self::Health => {
                 Endpoint::Storage
             }
+            Self::Lun => Endpoint::Lun,
             Self::Update => Endpoint::Update,
         }
     }
@@ -95,6 +98,7 @@ impl Metric {
             Self::Pool => "com.jfms7s.synology.pool",
             Self::Health => "com.jfms7s.synology.health",
             Self::StorageIo => "com.jfms7s.synology.storageio",
+            Self::Lun => "com.jfms7s.synology.lun",
             Self::Update => "com.jfms7s.synology.update",
         }
     }
@@ -112,6 +116,7 @@ impl Metric {
             Self::Pool => "Pool",
             Self::Health => "NAS",
             Self::StorageIo => "I/O",
+            Self::Lun => "LUN",
             Self::Update => "DSM",
         }
     }
@@ -180,6 +185,13 @@ impl Metric {
                 dial: Some(Axis::Problem),
                 ..none
             },
+            // Hours since the newest snapshot; the dial steps through the LUNs.
+            Self::Lun => Fields {
+                target: Some("LUN"),
+                dial: Some(Axis::Target),
+                threshold_unit: Some("h"),
+                ..none
+            },
             Self::Update => none,
         }
     }
@@ -195,6 +207,9 @@ impl Metric {
             Self::Volume => Some((80.0, 90.0)),
             // Busy %: a disk pinned near 100 % is what makes I/O latency climb.
             Self::StorageIo => Some((80.0, 95.0)),
+            // Hours since the newest snapshot: a nightly snapshot goes amber
+            // after a missed run and red after two.
+            Self::Lun => Some((26.0, 50.0)),
             Self::Network | Self::DiskHealth | Self::Pool | Self::Health | Self::Update => None,
         }
     }
@@ -209,7 +224,7 @@ mod tests {
     fn uuids_are_unique_and_namespaced() {
         let uuids: HashSet<_> = Metric::ALL.iter().map(|m| m.uuid()).collect();
         assert_eq!(uuids.len(), Metric::ALL.len());
-        assert_eq!(uuids.len(), 11);
+        assert_eq!(uuids.len(), 12);
         assert!(uuids.iter().all(|u| u.starts_with("com.jfms7s.synology.")));
     }
 
@@ -232,6 +247,7 @@ mod tests {
         );
         assert_eq!(Metric::SysTemp.endpoint(), Endpoint::SystemInfo);
         assert_eq!(Metric::Update.endpoint(), Endpoint::Update);
+        assert_eq!(Metric::Lun.endpoint(), Endpoint::Lun);
     }
 
     #[test]
@@ -261,5 +277,8 @@ mod tests {
         assert_eq!(Metric::Pool.default_thresholds(), None);
         assert_eq!(Metric::StorageIo.default_thresholds(), Some((80.0, 95.0)));
         assert_eq!(Metric::StorageIo.fields().threshold_unit, Some("%"));
+        assert_eq!(Metric::Lun.default_thresholds(), Some((26.0, 50.0)));
+        assert_eq!(Metric::Lun.fields().threshold_unit, Some("h"));
+        assert_eq!(Metric::Lun.fields().target, Some("LUN"));
     }
 }

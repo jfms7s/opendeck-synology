@@ -26,19 +26,20 @@ keyring again even on an *Open DSM* key.
 | Storage Pool | Normal / Degraded / Rebuild 43 % | each pool |
 | NAS Health | `OK` and `1 pool · 3 disks · 1 volume`, or the worst problem by name (`Failing` · `Drive 2`) | each problem (doesn't move when all is well) |
 | Storage I/O | how busy the disks are: busy %, read or write rate, or IOPS (read + write), for all disks, one disk or one volume | busy → read → write → IOPS |
+| iSCSI LUNs | `3 h` and `4 LUNs` (the age of the oldest of the LUNs' newest snapshots), or the worst LUN by name (`No snap` · `k8s-csi-pvc-…`) | each LUN → all LUNs |
 | DSM Update | up to date, or the pending version | - |
 
 Numeric actions have **warn** and **critical** thresholds (the key turns amber or red).
 The defaults are CPU 70/90 %, RAM 80/95 %, system temperature 60/70 °C, disk temperature
-50/60 °C, volume 80/90 % and Storage I/O 80/95 % busy (the colour and the dial's bar follow
-busy % in every view); network thresholds are off until you set them, in MB/s. In the
+50/60 °C, volume 80/90 %, Storage I/O 80/95 % busy and iSCSI LUNs 26/50 h since the newest snapshot (the colour and the dial's bar follow
+busy % in every view; LUN thresholds are in hours); network thresholds are off until you set them, in MB/s. In the
 *Free* view the bar still shows % used. A Volume key can instead alarm on **GB free**
 (*Thresholds: GB free*): it turns amber or red when free space drops to the warn or
 critical value, and these thresholds are off until you set them (switching between
 % and GB clears the values typed for the other). Keys
 reading the same data share one request to the NAS, every 5 s for CPU, RAM, network and Storage I/O,
-30 s for system temperature, 60 s for disks, volumes, pools and NAS Health, and 6 h for
-DSM Update; pressing a key refreshes it at once.
+30 s for system temperature, 60 s for disks, volumes, pools and NAS Health, 5 min for iSCSI
+LUNs (one request plus one per LUN, at most 32 LUNs), and 6 h for DSM Update; pressing a key refreshes it at once.
 
 **NAS Health** has no thresholds of its own: it turns red for a degraded or crashed pool
 or volume, a failing disk, or a volume over 90 %, and amber for anything else not normal
@@ -46,6 +47,17 @@ or volume, a failing disk, or a volume over 90 %, and amber for anything else no
 more. It names the worst item; its colour is always the worst level, even while the dial
 shows a lesser problem. It reads the same storage data as the other storage keys, so it
 adds no request to the NAS.
+
+**iSCSI LUNs** shows each LUN's state and the age of its newest snapshot. A LUN turns red
+when it is degraded or crashed and amber for any other state that is not normal (an unknown
+word included), and amber or red when its newest snapshot is older than the warn or
+critical threshold (default 26 / 50 h, so a nightly snapshot goes
+amber after one missed run). A LUN with no snapshot, or whose snapshots could not be read,
+is amber (`No snap`, `N/A`). The key shows the oldest age while all is well and otherwise
+the worst LUN by name; set a target to follow one LUN. LUNs past the 32nd are only counted
+(`+N more`). It needs an account allowed to read SAN Manager's LUNs and their snapshots
+(otherwise the key shows `Denied`; the other keys are unaffected). It only reads: it never takes or deletes
+snapshots.
 
 When the NAS stops answering, keys keep the last value and turn grey with a `!` after
 three failed refreshes in a row; they never drop to a misleading zero. Retries back off
@@ -264,7 +276,7 @@ pass against a NAS with a publicly trusted one.
       a key brings the prompt back, and unlocking connects.
 - [ ] A wrong password shows *Wrong account or password* and DSM's log shows exactly one
       failed login, not one per refresh.
-- [ ] Each of the eleven actions shows a sensible value on a key and on a dial; rotating each
+- [ ] Each of the twelve actions shows a sensible value on a key and on a dial; rotating each
       dial cycles as described above and the subject line shows `‹ … n/m ›`.
 - [ ] Setting a CPU warn threshold below the current load turns the key amber.
 - [ ] A Volume key set to *Show as: Free* shows the same free space as DSM's Storage
@@ -273,6 +285,9 @@ pass against a NAS with a publicly trusted one.
 - [ ] Storage I/O: while a large file copies to the NAS, a key on its volume shows the
       write rate rising and busy % above idle; the rates roughly match DSM's Resource
       Monitor › Disk / Volume (confirms the units: bytes and operations per second).
+- [ ] An iSCSI LUNs key shows the LUN count and the newest snapshot's age (not
+      `Error · DSM …`); a LUN whose newest snapshot is older than the warn threshold turns
+      the key amber.
 - [ ] A key, and a dial (push and touch), set to **On press: Open DSM** opens the DSM
       login page of the saved NAS in the browser and does not refresh; a key left on
       *Refresh* still refreshes.

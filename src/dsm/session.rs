@@ -8,8 +8,8 @@
 //!   retrying a wrong password is what trips DSM's auto-block.
 //! - `logout` closes a session for good: a request still on its way when the
 //!   connection was replaced can't sign it in again and leak a DSM session.
-//! - An API that still says 105 after a fresh login is denied to this
-//!   account: that is believed for `DENIAL_MEMORY`, so a poll of it doesn't
+//! - An API method that still says 105 after a fresh login is denied to
+//!   this account: that is believed for `DENIAL_MEMORY`, so a poll of it doesn't
 //!   sign in and out again each time.
 
 use crate::dsm::api::{AUTH, ApiInfo, ApiMap, discover};
@@ -30,7 +30,7 @@ use tokio::time::Instant;
 pub const SESSION_NAME: &str = "OpenDeck";
 
 /// Codes meaning "your session is gone", worth one silent re-login.
-const SESSION_LOST: [i64; 3] = [106, 107, 119];
+pub(crate) const SESSION_LOST: [i64; 3] = [106, 107, 119];
 /// "No permission" - also what a just-expired session can look like, so it
 /// gets one re-login before being believed.
 const NO_PERMISSION: i64 = 105;
@@ -85,6 +85,11 @@ pub struct Session {
     denied: StdMutex<HashMap<String, Instant>>,
 }
 
+/// The `denied` map's key for one API method.
+fn denial_key(api: &str, method: &str) -> String {
+    format!("{api}.{method}")
+}
+
 impl Session {
     pub fn new(transport: Arc<dyn Transport>, creds: Credentials, on_did: DidListener) -> Self {
         Self {
@@ -113,7 +118,7 @@ impl Session {
         let (apis, sid, generation) = self.ensure_login().await?;
         let info = apis.get(api).ok_or_else(|| api_error(api, NO_SUCH_API))?;
         let first = self.request(info, api, method, &sid, params).await?;
-        let code = match self.judge_first(api, first) {
+        let code = match self.judge_first(api, method, first) {
             ControlFlow::Break(done) => return done,
             ControlFlow::Continue(code) => code,
         };
@@ -122,7 +127,7 @@ impl Session {
             self.logout_superseded(&apis, &sid, superseded).await;
         }
         let second = self.request(info, api, method, &sid, params).await?;
-        self.judge_second(api, second)
+        self.judge_second(api, method, second)
     }
 
     /// Reads the first answer: done (`Break`), or the code that earns the one
@@ -130,16 +135,17 @@ impl Session {
     fn judge_first(
         &self,
         api: &str,
+        method: &str,
         answer: Result<Value, i64>,
     ) -> ControlFlow<Result<Value, DsmError>, i64> {
         match answer {
             Ok(data) => {
-                self.forget_denial(api);
+                self.forget_denial(api, method);
                 ControlFlow::Break(Ok(data))
             }
             // Denied on a fresh login not long ago: believe it this time,
             // rather than sign in and out again on every poll.
-            Err(NO_PERMISSION) if self.recently_denied(api) => {
+            Err(NO_PERMISSION) if self.recently_denied(api, method) => {
                 ControlFlow::Break(Err(DsmError::Permission { api: api.into() }))
             }
             Err(code) if SESSION_LOST.contains(&code) || code == NO_PERMISSION => {
@@ -150,14 +156,19 @@ impl Session {
     }
 
     /// Reads the answer after the re-login: a 105 here is a confirmed denial.
-    fn judge_second(&self, api: &str, answer: Result<Value, i64>) -> Result<Value, DsmError> {
+    fn judge_second(
+        &self,
+        api: &str,
+        method: &str,
+        answer: Result<Value, i64>,
+    ) -> Result<Value, DsmError> {
         match answer {
             Ok(data) => {
-                self.forget_denial(api);
+                self.forget_denial(api, method);
                 Ok(data)
             }
             Err(NO_PERMISSION) => {
-                self.remember_denial(api);
+                self.remember_denial(api, method);
                 Err(DsmError::Permission { api: api.into() })
             }
             Err(code) => Err(api_error(api, code)),
@@ -175,21 +186,28 @@ impl Session {
         }
     }
 
-    /// Whether `api` answered 105 on a fresh login within `DENIAL_MEMORY`.
-    fn recently_denied(&self, api: &str) -> bool {
+    /// Whether `api`.`method` answered 105 on a fresh login within
+    /// `DENIAL_MEMORY`. Keyed per method, not per API: DSM can allow one
+    /// method of an API and deny another (`SYNO.Core.ISCSI.LUN` `list`
+    /// vs. `list_snapshot`), and a success of one must not erase the
+    /// other's denial, or every poll would sign in and out again.
+    fn recently_denied(&self, api: &str, method: &str) -> bool {
         let denied = self.denied.lock().unwrap();
         denied
-            .get(api)
+            .get(&denial_key(api, method))
             .is_some_and(|at| at.elapsed() < DENIAL_MEMORY)
     }
 
-    fn remember_denial(&self, api: &str) {
+    fn remember_denial(&self, api: &str, method: &str) {
         let now = Instant::now();
-        self.denied.lock().unwrap().insert(api.to_string(), now);
+        self.denied
+            .lock()
+            .unwrap()
+            .insert(denial_key(api, method), now);
     }
 
-    fn forget_denial(&self, api: &str) {
-        self.denied.lock().unwrap().remove(api);
+    fn forget_denial(&self, api: &str, method: &str) {
+        self.denied.lock().unwrap().remove(&denial_key(api, method));
     }
 
     /// Logs in with a 2FA code, asking DSM to remember this device; the new
@@ -759,6 +777,28 @@ mod tests {
             "the second poll believes the denial"
         );
         assert_eq!(fake.count("logout"), 1, "and replaces no session");
+    }
+
+    #[tokio::test]
+    async fn a_denied_method_stays_denied_when_another_method_of_its_api_works() {
+        use crate::dsm::api::LUN;
+        let fake = numbered(|r| match get(r, "method").as_deref() {
+            Some("list_snapshot") => Err(105),
+            _ => Ok(json!({ "ok": true })),
+        });
+        let s = session(&fake);
+        assert_eq!(s.call(LUN, "list_snapshot", &[]).await, denied(LUN));
+        assert_eq!(fake.count("login"), 2, "the first 105 gets its re-login");
+        for _ in 0..3 {
+            assert_eq!(s.call(LUN, "list", &[]).await, Ok(json!({ "ok": true })));
+            assert_eq!(s.call(LUN, "list_snapshot", &[]).await, denied(LUN));
+        }
+        assert_eq!(
+            fake.count("login"),
+            2,
+            "a working `list` must not erase the `list_snapshot` denial"
+        );
+        assert_eq!(fake.count("logout"), 1);
     }
 
     #[tokio::test]

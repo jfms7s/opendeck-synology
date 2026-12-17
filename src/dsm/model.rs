@@ -122,13 +122,50 @@ pub struct UpdateStatus {
     pub version: Option<String>,
 }
 
-/// One poll result of any of the four endpoints.
+/// How many LUNs one poll keeps, asks for snapshots and shows; the rest are
+/// only counted (`Luns::more`), which bounds the request count.
+pub const MAX_LUNS: usize = 32;
+
+/// The newest snapshot of one LUN.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotAge {
+    /// `list_snapshot` answered with no snapshots.
+    None,
+    /// The newest `create_time`, epoch seconds.
+    At(u64),
+    /// Not asked (the LUN has no uuid), the call failed, or snapshots came
+    /// back but none had a readable `create_time`: never "no snapshots".
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Lun {
+    /// `None` when DSM sent none: the LUN cannot be asked for snapshots.
+    pub uuid: Option<String>,
+    pub name: String,
+    /// Lower-cased state word, `unknown` if absent (like `lower`).
+    pub status: String,
+    pub snapshot: SnapshotAge,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Luns {
+    /// At most `MAX_LUNS`, in DSM's order.
+    pub luns: Vec<Lun>,
+    /// LUNs past `MAX_LUNS`: counted, not queried or shown.
+    pub more: usize,
+    /// The plugin's clock (epoch seconds) when the poll completed.
+    pub checked_at: u64,
+}
+
+/// One poll result of any of the five endpoints.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Payload {
     Utilization(Utilization),
     SystemInfo(SystemInfo),
     Storage(Storage),
     Update(UpdateStatus),
+    Luns(Luns),
 }
 
 pub(crate) fn num(v: &Value) -> Option<f64> {
@@ -360,6 +397,54 @@ pub fn parse_update(data: &Value) -> Result<UpdateStatus, String> {
         available,
         version: if available { text(&u["version"]) } else { None },
     })
+}
+
+/// The `list` answer: every LUN, in DSM's order, snapshots not yet asked
+/// (`Unknown`; the fetch fills them in) and `checked_at` 0 (the fetch stamps
+/// it). `data.luns` must be an array, else the poll fails as bad data. A LUN
+/// without a `name` is called by its uuid, then `LUN <n>` (1-based).
+pub fn parse_luns(data: &Value) -> Result<Luns, String> {
+    let list = data["luns"].as_array().ok_or("missing `luns` array")?;
+    let luns = list
+        .iter()
+        .take(MAX_LUNS)
+        .enumerate()
+        .map(|(i, l)| {
+            let uuid = text(&l["uuid"]);
+            Lun {
+                name: text(&l["name"])
+                    .or_else(|| uuid.clone())
+                    .unwrap_or_else(|| format!("LUN {}", i + 1)),
+                status: lower(&l["status"]),
+                snapshot: SnapshotAge::Unknown,
+                uuid,
+            }
+        })
+        .collect();
+    Ok(Luns {
+        luns,
+        more: list.len().saturating_sub(MAX_LUNS),
+        checked_at: 0,
+    })
+}
+
+/// The `list_snapshot` answer for one LUN. `data.snapshots` must be an
+/// array. Newest `create_time` (number or numeric string, finite, not
+/// negative, below 2^53) wins; entries with an unreadable one are skipped.
+/// An empty array is `None` (no snapshots); a non-empty one with nothing
+/// readable is `Unknown`, never "no snapshots" when there were some.
+pub fn newest_snapshot(data: &Value) -> Result<SnapshotAge, String> {
+    let list = data["snapshots"]
+        .as_array()
+        .ok_or("missing `snapshots` array")?;
+    if list.is_empty() {
+        return Ok(SnapshotAge::None);
+    }
+    Ok(list
+        .iter()
+        .filter_map(|s| io_count(&s["create_time"]))
+        .max()
+        .map_or(SnapshotAge::Unknown, SnapshotAge::At))
 }
 
 #[cfg(test)]
@@ -715,6 +800,86 @@ mod tests {
         );
     }
 
+    #[test]
+    fn parses_the_lun_fixtures() {
+        let l = parse_luns(&fixture("dsm7/lun_list.json")).unwrap();
+        assert_eq!((l.luns.len(), l.more), (3, 0));
+        assert_eq!(l.luns[0].name, "k8s-csi-pvc-1111aaaa");
+        assert_eq!(
+            l.luns[0].uuid.as_deref(),
+            Some("00000000-0000-0000-0000-000000000001")
+        );
+        assert_eq!(l.luns[0].status, "normal");
+        assert_eq!(l.luns[2].status, "crashed");
+        assert_eq!(l.luns[0].snapshot, SnapshotAge::Unknown);
+        assert_eq!(
+            newest_snapshot(&fixture("dsm7/lun_snapshots.json")),
+            Ok(SnapshotAge::At(1_760_000_300)),
+            "the newest one carries its create_time as a string"
+        );
+    }
+
+    #[test]
+    fn luns_need_an_array() {
+        assert!(parse_luns(&json!({})).is_err());
+        assert!(parse_luns(&json!({ "luns": {} })).is_err());
+        assert!(parse_luns(&json!({ "luns": [] })).unwrap().luns.is_empty());
+    }
+
+    #[test]
+    fn lun_names_and_states_fall_back() {
+        let l = parse_luns(&json!({ "luns": [
+            { "uuid": "u-1", "status": "Normal" },
+            { "status": "" },
+            { "name": "", "uuid": "" }
+        ] }))
+        .unwrap();
+        assert_eq!(
+            (l.luns[0].name.as_str(), l.luns[0].status.as_str()),
+            ("u-1", "normal")
+        );
+        assert_eq!(
+            (l.luns[1].name.as_str(), l.luns[1].status.as_str()),
+            ("LUN 2", "unknown")
+        );
+        assert_eq!(
+            (l.luns[2].name.as_str(), l.luns[2].uuid.as_deref()),
+            ("LUN 3", None)
+        );
+    }
+
+    #[test]
+    fn more_than_32_luns_are_capped_and_counted() {
+        let many: Vec<_> = (0..40)
+            .map(|i| json!({ "name": format!("l{i}") }))
+            .collect();
+        let l = parse_luns(&json!({ "luns": many })).unwrap();
+        assert_eq!((l.luns.len(), l.more), (32, 8));
+        assert_eq!(l.luns[31].name, "l31");
+    }
+
+    #[test]
+    fn snapshot_ages() {
+        let age = |v: Value| newest_snapshot(&v);
+        assert_eq!(age(json!({ "snapshots": [] })), Ok(SnapshotAge::None));
+        assert!(age(json!({})).is_err());
+        assert_eq!(
+            age(json!({ "snapshots": [{ "create_time": "bad" }, { "create_time": -1 }, {}] })),
+            Ok(SnapshotAge::Unknown),
+            "snapshots without a readable time never read as none"
+        );
+        assert_eq!(
+            age(
+                json!({ "snapshots": [{ "create_time": 5 }, { "create_time": "9" }, { "name": "x" }] })
+            ),
+            Ok(SnapshotAge::At(9))
+        );
+        assert_eq!(
+            age(json!({ "snapshots": [{ "create_time": 1e30 }] })),
+            Ok(SnapshotAge::Unknown)
+        );
+    }
+
     /// Real responses from the author's NAS (`scripts/capture-fixtures.sh`,
     /// kept out of git). Skipped when not recorded, so CI and fresh clones
     /// pass - unless `REQUIRE_REAL_FIXTURES=1`, for a pre-release run on the
@@ -764,6 +929,16 @@ mod tests {
         }
         if let Some(v) = recorded("update.json") {
             parse_update(&v).unwrap();
+        }
+        if let Some(v) = recorded("lun_list.json") {
+            let l = parse_luns(&v).unwrap();
+            assert!(l.luns.iter().all(|l| l.status != "unknown"), "{l:?}");
+        }
+        if let Some(v) = recorded("lun_snapshots.json") {
+            assert!(matches!(
+                newest_snapshot(&v).unwrap(),
+                SnapshotAge::At(_) | SnapshotAge::None
+            ));
         }
         if let Some(v) = recorded("login_keys.json") {
             let keys: Vec<String> = serde_json::from_value(v).unwrap();
