@@ -504,6 +504,13 @@ impl Services {
     /// new fetch (`None` when it can't connect).
     async fn connect(self: &Arc<Self>, epoch: u64) {
         let g = self.settle_secrets().await;
+        if !g.connection.host_is_valid() {
+            // Never log the value: userinfo in it may hold a password.
+            log::warn!(
+                "the saved connection's host field holds userinfo, a query, a fragment, \
+                 a percent-escape or whitespace; not connecting until it is fixed in the panel"
+            );
+        }
         if !g.connection.is_complete() {
             self.set_password(None);
             return self.go_idle(ConnStatus::NotConfigured);
@@ -998,6 +1005,29 @@ mod tests {
         wait_for(&s, connected).await;
         // The status is published before the poller's value: wait for it.
         wait_for_value(&mut rx).await;
+    }
+
+    /// A settings file whose host names another site (userinfo, a query...)
+    /// never connects, even with a password in the keyring for it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_saved_host_with_userinfo_never_connects() {
+        let bad = Connection {
+            host: "nas.lan@other.example".into(),
+            ..conn()
+        };
+        let secrets = Arc::new(MemoryStore::default());
+        secrets
+            .set(&password_key(&bad.secret_scope()), Some("pw"))
+            .unwrap();
+        let nas = healthy_nas();
+        let (s, _) = services_with(nas.clone(), secrets);
+        s.load_global(GlobalSettings {
+            connection: bad,
+            ..GlobalSettings::default()
+        })
+        .await;
+        assert_eq!(s.current_status(), ConnStatus::NotConfigured);
+        assert!(nas.requests().is_empty(), "{:?}", nas.requests());
     }
 
     #[tokio::test(flavor = "multi_thread")]

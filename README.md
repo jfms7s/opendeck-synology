@@ -71,7 +71,9 @@ first successful refresh.
 
 1. Add any Synology action and open its settings.
 2. Enter the NAS's host or IP address, the port (5001 for HTTPS), your DSM account and
-   password, then **Save and connect**. These are shared by every key; the password is
+   password, then **Save and connect**. The host is a name or address only: one with
+   `@`, `?`, `#`, `%`, `\` or spaces in it is refused, since it could send the password
+   to another site than the one it shows. These are shared by every key; the password is
    stored in the system keyring (GNOME Keyring / KWallet via Secret Service on Linux,
    the login Keychain on macOS), not in OpenDeck's settings file. The panel says where
    it actually is (see [Without a keyring](#without-a-keyring-flatpak)).

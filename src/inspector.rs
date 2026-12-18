@@ -373,6 +373,10 @@ impl PanelInbox {
     }
 }
 
+/// The answer to a host that could name another site than the NAS.
+const HOST_NOTICE: &str =
+    "The host must be the NAS's name or address only, without @, ?, #, %, \\ or spaces.";
+
 /// Carries out a panel request; `Some` is a message for the panel.
 async fn apply(services: &Arc<Services>, req: Request) -> Option<String> {
     match req {
@@ -393,6 +397,9 @@ async fn apply(services: &Arc<Services>, req: Request) -> Option<String> {
                 account,
                 pinned_sha256: None,
             };
+            if !conn.host_is_valid() {
+                return Some(HOST_NOTICE.into());
+            }
             services
                 .save_connection(conn, password.filter(|p| !p.is_empty()))
                 .await;
@@ -819,6 +826,23 @@ mod tests {
         assert!(notice.unwrap().contains("port"));
         assert!(sink.0.lock().unwrap().is_empty(), "nothing saved");
         assert!(!s.has_password());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_host_with_userinfo_is_answered_and_nothing_is_saved_or_sent() {
+        let nas = healthy_nas();
+        let (s, sink) = loaded(nas.clone(), Arc::new(MemoryStore::default())).await;
+        let req = Request::SaveConnection {
+            host: "nas.lan@other.example".into(),
+            port: json!(5001),
+            account: "jf".into(),
+            password: Some("pw".into()),
+        };
+        let notice = apply(&s, req).await;
+        assert!(notice.unwrap().contains("host"));
+        assert!(sink.0.lock().unwrap().is_empty(), "nothing saved");
+        assert!(!s.has_password());
+        assert!(nas.requests().is_empty(), "nothing sent to DSM");
     }
 
     #[tokio::test(flavor = "multi_thread")]

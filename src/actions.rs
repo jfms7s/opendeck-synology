@@ -103,15 +103,9 @@ impl<K: MetricKind> MetricAction<K> {
 pub fn press_url(press: PressAction, conn: &Connection) -> Option<String> {
     match press {
         PressAction::Refresh => None,
-        // A host with userinfo, a query or a fragment in it could name
-        // another site than the NAS: refresh instead of opening it.
-        PressAction::Dsm
-            if conn.is_complete()
-                && conn.https
-                && !conn
-                    .host()
-                    .contains(|c: char| c.is_whitespace() || "@?#\\%".contains(c)) =>
-        {
+        // `is_complete` refuses a host with userinfo, a query or a fragment
+        // in it (it could name another site than the NAS): refresh instead.
+        PressAction::Dsm if conn.is_complete() && conn.https => {
             Some(format!("{}/", conn.base_url()))
         }
         PressAction::Dsm => None,
