@@ -819,6 +819,14 @@ mod tests {
         assert!(html.contains("st.status.kind === \"keyringRefused\""));
     }
 
+    #[test]
+    fn the_panel_refuses_a_bad_host_with_the_plugins_words() {
+        let html = include_str!("../assets/propertyInspector/index.html");
+        let in_js = HOST_NOTICE.replace('\\', "\\\\");
+        assert!(html.contains(&format!("\"{in_js}\"")), "{in_js}");
+        assert!(html.contains("if (!hostLooksValid($(\"host\").value))"));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn an_invalid_port_is_answered_and_nothing_is_saved() {
         let (s, sink) = loaded(healthy_nas(), Arc::new(MemoryStore::default())).await;

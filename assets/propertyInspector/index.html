@@ -325,11 +325,31 @@
 			select.value = settings.target ?? (targets[0]?.id ?? "");
 		}
 
+		// Mirrors Connection::host_is_valid (a little stricter: it also checks
+		// what follows "]" in an IPv6 literal): a host that could name another
+		// site than the one shown, through userinfo, a query, a fragment or a
+		// second "://", is refused before the password leaves the panel.
+		function hostLooksValid(raw) {
+			let s = raw.trim();
+			const parts = s.split("://");
+			if (parts.length > 2) return false;
+			if (parts.length === 2) {
+				if (!/^[A-Za-z][A-Za-z0-9+.-]*$/.test(parts[0])) return false;
+				s = parts[1];
+			}
+			return !/[\s\p{Cc}@?#%\\]/u.test(s.split("/")[0]);
+		}
+
 		$("save").addEventListener("click", () => {
 			const port = $("port").value.trim() === "" ? limits.defaultPort : Number($("port").value);
 			if (!Number.isInteger(port) || port < 1 || port > 65535) {
 				// Keep what was typed (the password too) and say why.
 				$("notice").textContent = "The port must be a whole number from 1 to 65535.";
+				return;
+			}
+			if (!hostLooksValid($("host").value)) {
+				// The plugin refuses it too; keep what was typed (the password too) and say why.
+				$("notice").textContent = "The host must be the NAS's name or address only, without @, ?, #, %, \\ or spaces.";
 				return;
 			}
 			toPlugin({

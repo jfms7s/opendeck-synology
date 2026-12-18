@@ -79,10 +79,24 @@ impl Connection {
     /// backslash, a percent-escape, whitespace or a control character:
     /// `nas.lan@other.example` would show `nas.lan` but send the password
     /// to `other.example`. Anything else (IDN names included) is kept.
+    /// Also false when `://` appears anywhere but after one leading scheme:
+    /// `nas.lan/x://other.example` would otherwise normalise to
+    /// `other.example`.
     pub fn host_is_valid(&self) -> bool {
-        !self
-            .host()
-            .contains(|c: char| c.is_whitespace() || c.is_control() || "@?#\\%".contains(c))
+        let scheme_ok = match self.host.trim().split_once("://") {
+            None => true,
+            Some((scheme, rest)) => {
+                !rest.contains("://")
+                    && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                    && scheme
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+            }
+        };
+        scheme_ok
+            && !self
+                .host()
+                .contains(|c: char| c.is_whitespace() || c.is_control() || "@?#\\%".contains(c))
     }
 
     /// The one identity of "this NAS": scheme, host and port. The certificate
@@ -418,6 +432,11 @@ mod tests {
             "nas.lan\\other.example",
             "[fe80::1@other]",
             "nas.lan\u{7f}",
+            "nas.lan/x://other.example",
+            "nas.lan\\x://other.example",
+            "nas.lan:5001/x://other.example",
+            "https://nas.lan://other.example",
+            "://other.example",
         ] {
             let c = conn(host, 5001, true);
             assert!(!c.host_is_valid(), "{host:?}");
@@ -438,6 +457,7 @@ mod tests {
             "fe80::1",
             "n\u{e5}s.example",
             "nas.lan/@other.example",
+            "HTTPS://nas.lan",
         ] {
             let c = conn(host, 5001, true);
             assert!(c.host_is_valid(), "{host:?}");
