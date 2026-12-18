@@ -67,8 +67,36 @@ impl Connection {
         format!("{scheme}://{host}:{}", self.port)
     }
 
+    /// Host, account and port are set, and the host can only name itself.
     pub fn is_complete(&self) -> bool {
-        !self.host().is_empty() && !self.account.trim().is_empty() && self.port != 0
+        !self.host().is_empty()
+            && self.host_is_valid()
+            && !self.account.trim().is_empty()
+            && self.port != 0
+    }
+
+    /// False when the host holds userinfo, a query, a fragment, a
+    /// backslash, a percent-escape, whitespace or a control character:
+    /// `nas.lan@other.example` would show `nas.lan` but send the password
+    /// to `other.example`. Anything else (IDN names included) is kept.
+    /// Also false when `://` appears anywhere but after one leading scheme:
+    /// `nas.lan/x://other.example` would otherwise normalise to
+    /// `other.example`.
+    pub fn host_is_valid(&self) -> bool {
+        let scheme_ok = match self.host.trim().split_once("://") {
+            None => true,
+            Some((scheme, rest)) => {
+                !rest.contains("://")
+                    && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                    && scheme
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+            }
+        };
+        scheme_ok
+            && !self
+                .host()
+                .contains(|c: char| c.is_whitespace() || c.is_control() || "@?#\\%".contains(c))
     }
 
     /// The one identity of "this NAS": scheme, host and port. The certificate
@@ -389,6 +417,52 @@ mod tests {
             conn("fe80::1", 5001, true).base_url(),
             "https://[fe80::1]:5001"
         );
+    }
+
+    #[test]
+    fn a_host_that_could_name_another_site_is_invalid_and_incomplete() {
+        for host in [
+            "nas.lan@other.example",
+            "https://jf:pw@nas.lan:5001/",
+            "nas.lan?x=other.example",
+            "nas.lan#other",
+            "nas lan",
+            "nas.lan\tx",
+            "nas%2elan",
+            "nas.lan\\other.example",
+            "[fe80::1@other]",
+            "nas.lan\u{7f}",
+            "nas.lan/x://other.example",
+            "nas.lan\\x://other.example",
+            "nas.lan:5001/x://other.example",
+            "https://nas.lan://other.example",
+            "://other.example",
+        ] {
+            let c = conn(host, 5001, true);
+            assert!(!c.host_is_valid(), "{host:?}");
+            assert!(!c.is_complete(), "{host:?}");
+        }
+    }
+
+    #[test]
+    fn ordinary_hosts_stay_valid() {
+        for host in [
+            "nas.lan",
+            "  nas.lan  ",
+            "192.168.1.10",
+            "https://nas.lan:5001/",
+            "http://192.168.1.10/webman",
+            "nas.lan:5001",
+            "[fe80::1]:5001",
+            "fe80::1",
+            "n\u{e5}s.example",
+            "nas.lan/@other.example",
+            "HTTPS://nas.lan",
+        ] {
+            let c = conn(host, 5001, true);
+            assert!(c.host_is_valid(), "{host:?}");
+            assert!(c.is_complete(), "{host:?}");
+        }
     }
 
     #[test]

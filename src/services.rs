@@ -330,6 +330,11 @@ impl Services {
     /// and port), while any other connection starts without one. A plain
     /// HTTP connection is saved but never connects (`HttpsRequired`).
     pub async fn save_connection(self: &Arc<Self>, mut conn: Connection, password: Option<String>) {
+        // The panel refuses such a host first; never file a password under it.
+        if !conn.host_is_valid() {
+            log::warn!("refused to save a connection whose host field could name another site");
+            return;
+        }
         // Only settings from before 0.7.0 can name plain HTTP; a save never does.
         conn.https = true;
         let _saving = Saving::start(&self.saving);
@@ -504,6 +509,13 @@ impl Services {
     /// new fetch (`None` when it can't connect).
     async fn connect(self: &Arc<Self>, epoch: u64) {
         let g = self.settle_secrets().await;
+        if !g.connection.host_is_valid() {
+            // Never log the value: userinfo in it may hold a password.
+            log::warn!(
+                "the saved connection's host field holds userinfo, a query, a fragment, \
+                 a percent-escape or whitespace; not connecting until it is fixed in the panel"
+            );
+        }
         if !g.connection.is_complete() {
             self.set_password(None);
             return self.go_idle(ConnStatus::NotConfigured);
@@ -998,6 +1010,45 @@ mod tests {
         wait_for(&s, connected).await;
         // The status is published before the poller's value: wait for it.
         wait_for_value(&mut rx).await;
+    }
+
+    /// A settings file whose host names another site (userinfo, a query...)
+    /// never connects, even with a password in the keyring for it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_saved_host_with_userinfo_never_connects() {
+        let bad = Connection {
+            host: "nas.lan@other.example".into(),
+            ..conn()
+        };
+        let secrets = Arc::new(MemoryStore::default());
+        secrets
+            .set(&password_key(&bad.secret_scope()), Some("pw"))
+            .unwrap();
+        let nas = healthy_nas();
+        let (s, _) = services_with(nas.clone(), secrets);
+        s.load_global(GlobalSettings {
+            connection: bad,
+            ..GlobalSettings::default()
+        })
+        .await;
+        assert_eq!(s.current_status(), ConnStatus::NotConfigured);
+        assert!(nas.requests().is_empty(), "{:?}", nas.requests());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn saving_a_host_with_userinfo_stores_and_sends_nothing() {
+        let secrets = Arc::new(MemoryStore::default());
+        let nas = healthy_nas();
+        let (s, sink) = services_with(nas.clone(), secrets.clone());
+        s.load_global(GlobalSettings::default()).await;
+        let bad = Connection {
+            host: "nas.lan@other.example".into(),
+            ..conn()
+        };
+        s.save_connection(bad.clone(), Some("pw".into())).await;
+        assert!(sink.0.lock().unwrap().is_empty(), "nothing saved");
+        assert_eq!(secrets.get(&password_key(&bad.secret_scope())), Ok(None));
+        assert!(nas.requests().is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]

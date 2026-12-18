@@ -373,6 +373,10 @@ impl PanelInbox {
     }
 }
 
+/// The answer to a host that could name another site than the NAS.
+const HOST_NOTICE: &str =
+    "The host must be the NAS's name or address only, without @, ?, #, %, \\ or spaces.";
+
 /// Carries out a panel request; `Some` is a message for the panel.
 async fn apply(services: &Arc<Services>, req: Request) -> Option<String> {
     match req {
@@ -393,6 +397,9 @@ async fn apply(services: &Arc<Services>, req: Request) -> Option<String> {
                 account,
                 pinned_sha256: None,
             };
+            if !conn.host_is_valid() {
+                return Some(HOST_NOTICE.into());
+            }
             services
                 .save_connection(conn, password.filter(|p| !p.is_empty()))
                 .await;
@@ -812,6 +819,14 @@ mod tests {
         assert!(html.contains("st.status.kind === \"keyringRefused\""));
     }
 
+    #[test]
+    fn the_panel_refuses_a_bad_host_with_the_plugins_words() {
+        let html = include_str!("../assets/propertyInspector/index.html");
+        let in_js = HOST_NOTICE.replace('\\', "\\\\");
+        assert!(html.contains(&format!("\"{in_js}\"")), "{in_js}");
+        assert!(html.contains("if (!hostLooksValid($(\"host\").value))"));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn an_invalid_port_is_answered_and_nothing_is_saved() {
         let (s, sink) = loaded(healthy_nas(), Arc::new(MemoryStore::default())).await;
@@ -819,6 +834,23 @@ mod tests {
         assert!(notice.unwrap().contains("port"));
         assert!(sink.0.lock().unwrap().is_empty(), "nothing saved");
         assert!(!s.has_password());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_host_with_userinfo_is_answered_and_nothing_is_saved_or_sent() {
+        let nas = healthy_nas();
+        let (s, sink) = loaded(nas.clone(), Arc::new(MemoryStore::default())).await;
+        let req = Request::SaveConnection {
+            host: "nas.lan@other.example".into(),
+            port: json!(5001),
+            account: "jf".into(),
+            password: Some("pw".into()),
+        };
+        let notice = apply(&s, req).await;
+        assert!(notice.unwrap().contains("host"));
+        assert!(sink.0.lock().unwrap().is_empty(), "nothing saved");
+        assert!(!s.has_password());
+        assert!(nas.requests().is_empty(), "nothing sent to DSM");
     }
 
     #[tokio::test(flavor = "multi_thread")]
