@@ -2855,4 +2855,317 @@ mod tests {
         .await;
         assert_eq!(s.firmware(), None, "it belonged to the old connection");
     }
+
+    /// The plugin calls `logout` when OpenDeck closes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn closing_the_plugin_logs_the_session_out() {
+        let nas = counting_nas();
+        let (s, _) = services_with(nas.clone(), Arc::new(MemoryStore::default()));
+        s.load_global(GlobalSettings::default()).await;
+        s.save_connection(conn(), Some("pw".into())).await;
+        let mut rx = s.poller(Endpoint::Utilization).subscribe("key-1");
+        wait_for_value(&mut rx).await;
+        assert!(logouts(&nas).is_empty());
+        s.logout().await;
+        assert_eq!(logouts(&nas), ["s1"]);
+        // Without a session (never configured) it is a no-op.
+        let (idle, _) = services_with(counting_nas(), Arc::new(MemoryStore::default()));
+        idle.logout().await;
+    }
+
+    /// Gives `old.lan` a DSM version lookup that waits for a permit and
+    /// answers `DSM 6.0`; `new.lan` answers its own lookup with a refusal, so
+    /// its version stays unknown.
+    async fn firmware_asked_of_a_connection_replaced_meanwhile() -> Arc<Services> {
+        struct HoldInfo(Arc<FakeDsm>, Arc<tokio::sync::Semaphore>, Arc<AtomicU32>);
+        #[async_trait]
+        impl Transport for HoldInfo {
+            async fn call(
+                &self,
+                p: &str,
+                f: &[(&str, &str)],
+            ) -> Result<Result<Value, i64>, DsmError> {
+                if f.contains(&("method", "info")) {
+                    self.2.fetch_add(1, SeqCst);
+                    self.1.acquire().await.unwrap().forget();
+                }
+                self.0.call(p, f).await
+            }
+        }
+        let old = FakeDsm::new(|r| match r.get("method").map(String::as_str) {
+            Some("login") => Ok(json!({ "sid": "s1" })),
+            Some("info") => Ok(fixture("system.json")),
+            _ => Ok(fixture("utilization.json")),
+        });
+        let new = FakeDsm::new(|r| match r.get("method").map(String::as_str) {
+            Some("login") => Ok(json!({ "sid": "s1" })),
+            Some("info") => Err(117),
+            _ => Ok(fixture("utilization.json")),
+        });
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let asked = Arc::new(AtomicU32::new(0));
+        let held: Arc<dyn Transport> = Arc::new(HoldInfo(old.clone(), gate.clone(), asked.clone()));
+        let transports: TransportFactory = Arc::new(move |t: &Target| {
+            if t.base_url.contains("old.lan") {
+                Ok(held.clone())
+            } else {
+                Ok(new.clone() as Arc<dyn Transport>)
+            }
+        });
+        let (s, _) = services_over(transports, Arc::new(MemoryStore::default()));
+        s.load_global(GlobalSettings::default()).await;
+        s.save_connection(
+            Connection {
+                host: "old.lan".into(),
+                ..conn()
+            },
+            Some("pw".into()),
+        )
+        .await;
+        let _k = s.poller(Endpoint::Utilization).subscribe("key-1");
+        eventually("the old lookup is on its way", || asked.load(SeqCst) == 1).await;
+        s.save_connection(conn(), Some("pw".into())).await;
+        wait_for(&s, connected).await;
+        eventually("the new lookup was refused", || {
+            s.firmware_epoch.load(SeqCst) == s.epoch()
+        })
+        .await;
+        gate.add_permits(1);
+        eventually("the old lookup was answered", || old.count("info") == 1).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        s
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dsm_version_answered_after_a_reconnect_stays_off_the_new_connection() {
+        let s = firmware_asked_of_a_connection_replaced_meanwhile().await;
+        assert_eq!(s.firmware(), None);
+    }
+
+    /// Two quick settings changes reconnect once: the second one's
+    /// queued reconnect finds its settings already connected.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_burst_of_settings_reconnects_once() {
+        let nas = counting_nas();
+        let secrets = Arc::new(MemoryStore::default());
+        let other = Connection {
+            account: "admin".into(),
+            ..conn()
+        };
+        secrets.set(&password_key(&scope()), Some("pw-a")).unwrap();
+        secrets
+            .set(&password_key(&other.secret_scope()), Some("pw-b"))
+            .unwrap();
+        let (s, _) = services_with(nas.clone(), secrets);
+        let _k = s.poller(Endpoint::Utilization).subscribe("key-1");
+        let gate = s.connecting.lock().await;
+        s.receive_global(GlobalSettings {
+            connection: conn(),
+            ..GlobalSettings::default()
+        });
+        // The first change's reconnect is queued on `connecting` first.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let newest = GlobalSettings {
+            connection: other,
+            ..GlobalSettings::default()
+        };
+        s.receive_global(newest.clone());
+        eventually("both are adopted", || s.global() == newest).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(gate);
+        wait_for(&s, connected).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(s.epoch(), 1, "one reconnect for both");
+        assert_eq!(nas.count("login"), 1);
+        assert_eq!(last_login_password(&nas).as_deref(), Some("pw-b"));
+    }
+
+    /// While the keyring is still being read for a new connection, the panel
+    /// keeps saying where the old connection's password was found.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_panel_keeps_the_password_location_while_the_keyring_is_read_again() {
+        let pw = password_key(&scope());
+        let secrets = Arc::new(MemoryStore::default());
+        secrets.set(&pw, Some("pw")).unwrap();
+        let (s, _) = services_with(healthy_nas(), secrets.clone());
+        s.load_global(GlobalSettings {
+            connection: conn(),
+            ..GlobalSettings::default()
+        })
+        .await;
+        assert_eq!(s.password_stored(), Some(Stored::Keyring));
+        secrets.gate_key(&pw, 0);
+        let save = {
+            let s = s.clone();
+            tokio::spawn(async move { s.save_connection(conn(), None).await })
+        };
+        wait_for(&s, |st| *st == ConnStatus::KeyringPending).await;
+        assert_eq!(s.password_stored(), Some(Stored::Keyring));
+        secrets.open_key(&pw);
+        save.await.unwrap();
+        assert_eq!(s.password_stored(), Some(Stored::Keyring));
+    }
+
+    /// A device token that changes nothing in the settings file saves
+    /// nothing; one that clears an old copy from it saves the file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_device_token_saves_the_settings_only_when_the_file_changes() {
+        let secrets = Arc::new(MemoryStore::default());
+        let (s, sink) = services_with(healthy_nas(), secrets.clone());
+        s.load_global(GlobalSettings::default()).await;
+        s.save_connection(conn(), Some("pw".into())).await;
+        let saves = sink.0.lock().unwrap().len();
+        s.store_did(s.epoch(), scope(), Some("dev-1".into())).await;
+        assert_eq!(secrets.get(&did_key(&scope())), Ok(Some("dev-1".into())));
+        assert_eq!(sink.0.lock().unwrap().len(), saves, "nothing changed");
+        let mut g = s.global();
+        g.fallback_secrets = Some(FallbackSecrets {
+            did: Some("dev-old".into()),
+            scope: Some(scope()),
+            ..FallbackSecrets::default()
+        });
+        s.persist(g).await;
+        let saves = sink.0.lock().unwrap().len();
+        s.store_did(s.epoch(), scope(), Some("dev-2".into())).await;
+        assert_eq!(sink.0.lock().unwrap().len(), saves + 1);
+        assert_eq!(sink.last().fallback_secrets, None);
+    }
+
+    /// An endpoint's error proves the login worked (an account without admin
+    /// rights gets 105 everywhere); a failed API discovery or login does not.
+    #[test]
+    fn only_a_data_endpoints_error_counts_as_the_nas_answering() {
+        let api = |api: &str| DsmError::Api {
+            api: api.into(),
+            code: 105,
+        };
+        let parse = |api: &str| DsmError::Parse {
+            api: api.into(),
+            detail: "x".into(),
+        };
+        assert!(endpoint_answered(&api(crate::dsm::api::UTILIZATION)));
+        assert!(!endpoint_answered(&api(AUTH)));
+        assert!(!endpoint_answered(&api(INFO)));
+        assert!(endpoint_answered(&parse(crate::dsm::api::UTILIZATION)));
+        assert!(!endpoint_answered(&parse(AUTH)));
+        assert!(!endpoint_answered(&parse(INFO)));
+        assert!(endpoint_answered(&DsmError::Permission {
+            api: AUTH.into()
+        }));
+        assert!(!endpoint_answered(&DsmError::Transport("down".into())));
+    }
+
+    /// A refused keyring after `load_global`, with `connecting` free.
+    async fn refused_keyring() -> (Arc<Services>, Arc<MemoryStore>, String) {
+        let pw = password_key(&scope());
+        let secrets = Arc::new(MemoryStore::refusing(&[(&pw, "pw")]));
+        let (s, _) = services_with(healthy_nas(), secrets.clone());
+        s.load_global(GlobalSettings {
+            connection: conn(),
+            ..GlobalSettings::default()
+        })
+        .await;
+        assert!(matches!(s.current_status(), ConnStatus::KeyringRefused(_)));
+        (s, secrets, pw)
+    }
+
+    /// A press that finds a save under way leaves the keyring to it: the
+    /// save reconnects itself, and a second read would show a second prompt.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_press_during_a_save_starts_no_keyring_read_of_its_own() {
+        let (s, secrets, pw) = refused_keyring().await;
+        let (epoch, reads) = (s.epoch(), secrets.reads_of(&pw));
+        secrets.set_refusing(false);
+        let hold = s.connecting.lock().await;
+        let saving = Saving::start(&s.saving);
+        s.refresh(Endpoint::Utilization);
+        drop(saving);
+        drop(hold);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(s.epoch(), epoch, "no reconnect");
+        assert_eq!(secrets.reads_of(&pw), reads, "no keyring read");
+    }
+
+    /// A press whose keyring read waited for the connection lock gives way
+    /// to a reconnect that happened meanwhile.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_press_overtaken_by_a_reconnect_reads_the_keyring_once() {
+        let (s, secrets, pw) = refused_keyring().await;
+        let epoch = s.epoch();
+        let hold = s.connecting.lock().await;
+        s.refresh(Endpoint::Utilization);
+        // Still refused afterwards: only the epoch tells it to give way.
+        s.reconnect_locked(hold, false).await;
+        assert!(matches!(s.current_status(), ConnStatus::KeyringRefused(_)));
+        let reads = secrets.reads_of(&pw);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(s.epoch(), epoch + 1, "only the other reconnect");
+        assert_eq!(secrets.reads_of(&pw), reads);
+    }
+
+    /// A press whose keyring read waited for the connection lock gives way
+    /// to a save that started meanwhile (the status is still refused).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_press_overtaken_by_a_save_reads_the_keyring_once() {
+        let (s, secrets, pw) = refused_keyring().await;
+        let (epoch, reads) = (s.epoch(), secrets.reads_of(&pw));
+        secrets.set_refusing(false);
+        let hold = s.connecting.lock().await;
+        s.refresh(Endpoint::Utilization);
+        let saving = Saving::start(&s.saving);
+        drop(hold);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(saving);
+        assert_eq!(s.epoch(), epoch, "no reconnect");
+        assert_eq!(secrets.reads_of(&pw), reads, "no keyring read");
+    }
+
+    /// A press while the keyring still waits on the previous press's prompt
+    /// adds none: if the prompt is then denied, it was one read, not two.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_key_press_during_a_prompt_does_not_ask_again() {
+        let (s, secrets, pw) = refused_keyring().await;
+        let epoch = s.epoch();
+        secrets.set_refusing(false);
+        secrets.gate_key(&pw, 0);
+        s.refresh(Endpoint::Utilization);
+        wait_for(&s, |st| *st == ConnStatus::KeyringPending).await;
+        s.refresh(Endpoint::Utilization);
+        secrets.deny_key(&pw);
+        wait_for(&s, |st| matches!(st, ConnStatus::KeyringRefused(_))).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(s.epoch(), epoch + 1, "one reconnect, one prompt");
+    }
+
+    /// The wait before each keyring retry doubles: 20, 40, 80 ms... in tests.
+    #[tokio::test(start_paused = true)]
+    async fn the_keyring_retries_wait_twice_as_long_each_time() {
+        let pw = password_key(&scope());
+        let secrets = Arc::new(MemoryStore::unreadable(&[(&pw, "pw")]));
+        let (s, _) = services_with(healthy_nas(), secrets.clone());
+        s.load_global(GlobalSettings {
+            connection: conn(),
+            ..GlobalSettings::default()
+        })
+        .await;
+        let attempts = || secrets.reads_of(&pw) / PW_READS_PER_ATTEMPT;
+        let after = |ms: u64| async move {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            // The retry's keyring read runs on a blocking thread.
+            tokio::task::yield_now().await;
+        };
+        assert_eq!(attempts(), 1);
+        after(10).await;
+        assert_eq!(attempts(), 1, "the first retry is due at 20 ms");
+        after(40).await;
+        assert_eq!(attempts(), 2, "at 50 ms: one retry");
+        after(20).await;
+        assert_eq!(attempts(), 3, "at 70 ms: the second, due at 20 + 40 ms");
+        after(60).await;
+        assert_eq!(attempts(), 3, "at 130 ms: the third is due at 140 ms");
+        after(20).await;
+        assert_eq!(attempts(), 4, "at 150 ms");
+        after(1000).await;
+        assert_eq!(attempts(), 1 + KEYRING_RETRIES as usize);
+    }
 }
