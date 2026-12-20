@@ -568,6 +568,32 @@ mod tests {
         );
     }
 
+    /// Watchers hear of a cleared error only if something was cleared: an
+    /// error without failures, or failures without an error, both count.
+    #[test]
+    fn clearing_wakes_watchers_only_when_something_changes() {
+        let p = Poller::<u32>::new(S(5));
+        let mut rx = p.inner.tx.subscribe();
+        let need_code = || Some(DsmError::Auth(AuthError::NeedOtp));
+        // (error, failures, whether clearing has anything to change)
+        for (error, failures, changes) in [
+            (None, 0, false),
+            (need_code(), 0, true),
+            (None, 3, true),
+            (need_code(), 3, true),
+        ] {
+            p.inner.tx.send_modify(|st| {
+                st.error = error;
+                st.failures = failures;
+            });
+            rx.mark_unchanged();
+            p.clear_error();
+            assert_eq!(rx.has_changed().unwrap(), changes, "{failures} failures");
+            let st = p.latest();
+            assert_eq!((st.error, st.failures), (None, 0));
+        }
+    }
+
     /// Fails until `ok` is set, then counts up from 100.
     fn flaky(n: Arc<AtomicU32>, ok: Arc<std::sync::atomic::AtomicBool>) -> Fetch<u32> {
         Arc::new(move || {
