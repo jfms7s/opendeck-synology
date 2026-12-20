@@ -152,6 +152,13 @@ mod tests {
     }
 
     #[test]
+    fn every_endpoint_is_written_against_version_1() {
+        for e in Endpoint::ALL {
+            assert_eq!(e.version(), 1, "{e:?}");
+        }
+    }
+
+    #[test]
     fn default_intervals_match_the_spec() {
         assert_eq!(Endpoint::Utilization.default_interval().as_secs(), 5);
         assert_eq!(Endpoint::SystemInfo.default_interval().as_secs(), 30);

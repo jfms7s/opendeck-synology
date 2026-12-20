@@ -919,6 +919,20 @@ mod tests {
         assert_eq!(get(&last, "_sid").as_deref(), Some("s1"));
     }
 
+    /// A logout moves the generation on, like a login does: a caller that
+    /// saw the logged-out sid must never take it for the current one.
+    #[tokio::test]
+    async fn logout_moves_the_generation_on() {
+        let fake = signed_in(Ok(json!({})));
+        let s = session(&fake);
+        s.call(UTILIZATION, "get", &[]).await.unwrap();
+        let before = s.state.lock().await.generation;
+        s.logout().await;
+        let st = s.state.lock().await;
+        assert_eq!(st.generation, before + 1);
+        assert!(st.sid.is_none());
+    }
+
     #[tokio::test]
     async fn a_logged_out_session_never_signs_in_again() {
         let fake = signed_in(Ok(json!({ "ok": true })));
