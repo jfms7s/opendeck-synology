@@ -649,6 +649,60 @@ mod tests {
         assert_eq!(u.io.volumes[0].id, "volume1");
     }
 
+    fn io_stat_for(id: &str) -> IoStat {
+        IoStat {
+            id: id.into(),
+            name: id.into(),
+            busy_pct: 1.0,
+            read_bps: 0,
+            write_bps: 0,
+            read_iops: 0,
+            write_iops: 0,
+        }
+    }
+
+    #[test]
+    fn storage_io_is_empty_only_without_any_of_its_three_parts() {
+        assert!(StorageIo::default().is_empty());
+        let one = io_stat_for("x");
+        assert!(
+            !StorageIo {
+                all_disks: Some(one.clone()),
+                ..StorageIo::default()
+            }
+            .is_empty()
+        );
+        assert!(
+            !StorageIo {
+                disks: vec![one.clone()],
+                ..StorageIo::default()
+            }
+            .is_empty()
+        );
+        assert!(
+            !StorageIo {
+                volumes: vec![one],
+                ..StorageIo::default()
+            }
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn only_a_trailing_number_turns_an_id_into_a_label() {
+        assert_eq!(numbered("Volume", "volume_1"), "Volume 1");
+        assert_eq!(numbered("Pool", "reuse_12"), "Pool 12");
+        assert_eq!(numbered("Volume", "volume_"), "volume_", "empty suffix");
+        assert_eq!(numbered("Volume", "volume_x"), "volume_x", "not a number");
+        assert_eq!(numbered("Volume", "volume_1a"), "volume_1a");
+        assert_eq!(numbered("Volume", "volume"), "volume", "no suffix");
+        assert_eq!(volume_label("volume3"), "Volume 3");
+        assert_eq!(volume_label("volume"), "volume", "empty suffix");
+        assert_eq!(volume_label("volumex"), "volumex", "not a number");
+        assert_eq!(volume_label("volume1a"), "volume1a");
+        assert_eq!(volume_label("other"), "other");
+    }
+
     #[test]
     fn io_alone_is_still_a_utilization_reply() {
         let mut v = fixture("dsm7/utilization_io.json");

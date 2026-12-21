@@ -183,6 +183,35 @@ mod tests {
     }
 
     #[test]
+    fn auth_at_exactly_the_minimum_version_is_accepted() {
+        let mut v = info();
+        v[AUTH]["maxVersion"] = json!(MIN_AUTH_VERSION);
+        let map = parse_api_info(&v).unwrap();
+        assert_eq!(u64::from(map[AUTH].version), MIN_AUTH_VERSION);
+        v[AUTH]["maxVersion"] = json!(MIN_AUTH_VERSION - 1);
+        assert!(parse_api_info(&v).is_err());
+    }
+
+    #[test]
+    fn an_api_that_accepts_version_zero_is_still_asked_for_version_1() {
+        let mut v = info();
+        v[UTILIZATION]["minVersion"] = json!(0);
+        v[UTILIZATION]["maxVersion"] = json!(3);
+        assert_eq!(parse_api_info(&v).unwrap()[UTILIZATION].version, 1);
+    }
+
+    #[test]
+    fn a_negative_whole_version_is_refused_not_read_as_zero() {
+        assert_eq!(version_num(&json!(-1)), None);
+        assert_eq!(version_num(&json!("-1")), None);
+        assert_eq!(version_num(&json!(1.5)), None);
+        assert_eq!(version_num(&json!(3)), Some(3));
+        let mut v = info();
+        v[UTILIZATION]["minVersion"] = json!(-1);
+        assert!(!parse_api_info(&v).unwrap().contains_key(UTILIZATION));
+    }
+
+    #[test]
     fn a_version_beyond_u32_is_refused_rather_than_truncated() {
         let mut v = info();
         v[UTILIZATION]["minVersion"] = json!(4_294_967_297_u64);

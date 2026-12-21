@@ -273,6 +273,15 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn a_failed_reply_without_an_error_code_reads_as_minus_one() {
+        assert_eq!(unwrap_envelope(json!({ "success": false })), Ok(Err(-1)));
+        assert_eq!(
+            unwrap_envelope(json!({ "success": false, "error": {} })),
+            Ok(Err(-1))
+        );
+    }
+
     #[tokio::test]
     async fn posts_a_form_body_and_keeps_secrets_out_of_the_url() {
         let (port, request) = http_server().await;
